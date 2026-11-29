@@ -1173,9 +1173,10 @@ class PlexBasePosterManager {
 
       // The marker alone is definitive; the weaker WebP inference still needs ourOverlayPosterUrl to corroborate it.
       if (
-        !isTrackedOriginal &&
-        (hasAgregarrOverlayMarker(posterBuffer) ||
-          (metadata.ourOverlayPosterUrl && isWebpBuffer(posterBuffer)))
+        hasAgregarrOverlayMarker(posterBuffer) ||
+        (!isTrackedOriginal &&
+          metadata.ourOverlayPosterUrl &&
+          isWebpBuffer(posterBuffer))
       ) {
         logger.warn(
           'Unrecognised generated poster on an overlaid item - refusing to adopt it as the base',
@@ -1191,7 +1192,7 @@ class PlexBasePosterManager {
         if (!trackedOriginal) {
           throw new Error(
             withTried(
-              'Cannot use the current Plex poster as base - it appears to be our own overlay and no original poster is tracked. Please re-download base posters.',
+              'Cannot use the current Plex poster as base - it appears to be our own overlay and no original poster is tracked. Reset this poster in Plex to its original artwork, then try again.',
               tried
             )
           );
@@ -1234,7 +1235,7 @@ class PlexBasePosterManager {
 
         throw new Error(
           withTried(
-            'Cannot use the current Plex poster as base - it appears to be our own overlay, and the original could not be recovered. Please re-download base posters.',
+            'Cannot use the current Plex poster as base - it appears to be our own overlay, and the original could not be recovered. Reset this poster in Plex to its original artwork, then try again.',
             tried
           )
         );
@@ -1370,8 +1371,13 @@ class PlexBasePosterManager {
   async downloadAllBasePosterForLibrary(
     plexApi: PlexAPI,
     libraryId: string,
-    onProgress?: (current: number, total: number, failed: number) => void
-  ): Promise<{ success: number; failed: number }> {
+    onProgress?: (
+      current: number,
+      total: number,
+      failed: number,
+      skipped: number
+    ) => void
+  ): Promise<{ success: number; failed: number; skippedOverlaid: number }> {
     logger.info('Starting bulk base poster download', {
       label: 'PlexBasePosterManager',
       libraryId,
@@ -1399,6 +1405,7 @@ class PlexBasePosterManager {
 
     let successCount = 0;
     let failedCount = 0;
+    let skippedOverlaidCount = 0;
 
     for (let i = 0; i < allItems.length; i++) {
       const item = allItems[i];
@@ -1415,17 +1422,28 @@ class PlexBasePosterManager {
             ratingKey: item.ratingKey,
           });
           failedCount++;
-          continue;
+        } else {
+          const posterBuffer = await this.downloadFromPlex(
+            plexApi,
+            preferredPosterUrl,
+            item.ratingKey
+          );
+
+          if (hasAgregarrOverlayMarker(posterBuffer)) {
+            logger.warn(
+              'Current Plex poster is an Agregarr overlay - not saving it as a base',
+              {
+                label: 'PlexBasePosterManager',
+                title: item.title,
+                ratingKey: item.ratingKey,
+              }
+            );
+            skippedOverlaidCount++;
+          } else {
+            await this.storeBasePoster(posterBuffer, libraryId, item.ratingKey);
+            successCount++;
+          }
         }
-
-        const posterBuffer = await this.downloadFromPlex(
-          plexApi,
-          preferredPosterUrl,
-          item.ratingKey
-        );
-        await this.storeBasePoster(posterBuffer, libraryId, item.ratingKey);
-
-        successCount++;
       } catch (error) {
         logger.error('Failed to download base poster', {
           label: 'PlexBasePosterManager',
@@ -1437,7 +1455,7 @@ class PlexBasePosterManager {
       }
 
       if (onProgress) {
-        onProgress(i + 1, allItems.length, failedCount);
+        onProgress(i + 1, allItems.length, failedCount, skippedOverlaidCount);
       }
     }
 
@@ -1446,9 +1464,14 @@ class PlexBasePosterManager {
       libraryId,
       successCount,
       failedCount,
+      skippedOverlaidCount,
     });
 
-    return { success: successCount, failed: failedCount };
+    return {
+      success: successCount,
+      failed: failedCount,
+      skippedOverlaid: skippedOverlaidCount,
+    };
   }
 
   /**

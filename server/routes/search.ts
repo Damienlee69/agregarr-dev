@@ -122,11 +122,13 @@ searchRouter.get('/search', async (req, res) => {
     if (searchResults.MediaContainer?.Hub) {
       for (const hub of searchResults.MediaContainer.Hub) {
         if (hub.Metadata) {
-          // Filter out results with a "reason" field - these are related matches, not direct title matches
-          // Direct matches won't have a reason field
-          const directMatches = hub.Metadata.filter(
-            (item) => !(item as { reason?: string }).reason
-          );
+          // Direct hits carry no reason, "section" or "originalTitle"; other reasons are related matches
+          const directMatches = hub.Metadata.filter((item) => {
+            const reason = (item as { reason?: string }).reason;
+            return (
+              !reason || reason === 'section' || reason === 'originalTitle'
+            );
+          });
           rawResults.push(...directMatches);
         }
       }
@@ -134,8 +136,14 @@ searchRouter.get('/search', async (req, res) => {
 
     // Keep every artwork type supported by the overlay system.
     const filteredResults: PlexSearchResult[] = [];
+    const seenRatingKeys = new Set<string>();
 
     for (const item of rawResults) {
+      if (seenRatingKeys.has(item.ratingKey)) {
+        continue;
+      }
+      seenRatingKeys.add(item.ratingKey);
+
       if (
         item.type !== 'movie' &&
         item.type !== 'show' &&
@@ -299,21 +307,19 @@ type AttributeType = (typeof ATTRIBUTE_TYPES)[number];
 
 /**
  * Discover attribute values (genre/decade/resolution/contentRating) for a library,
- * with rendered-name conflict detection against existing collections
- * GET /api/v1/plex/library/:libraryId/attributes/:attributeType?template=...&configId=...
+ * plus the library's existing collection titles (excluding this config's own)
+ * GET /api/v1/plex/library/:libraryId/attributes/:attributeType?configId=...
  */
 searchRouter.get(
   '/library/:libraryId/attributes/:attributeType',
   async (req, res) => {
     const { libraryId, attributeType } = req.params;
-    const template = req.query.template as string | undefined;
     const configId = req.query.configId as string | undefined;
 
     logger.debug('Library attribute discovery requested', {
       label: 'PlexLibraryAttributes',
       libraryId,
       attributeType,
-      hasTemplate: !!template,
       configId,
     });
 
@@ -390,27 +396,13 @@ searchRouter.get(
           })
         : libraryCollections;
 
-      const conflicts: { title: string; ratingKey: string }[] = [];
+      const existingTitles = relevantCollections.map((c) => c.title);
 
-      for (const value of values) {
-        const renderedTitle = template
-          ? template.replace('{value}', value.title)
-          : value.title;
-
-        const conflict = relevantCollections.find(
-          (collection) =>
-            collection.title.toLowerCase() === renderedTitle.toLowerCase()
-        );
-
-        if (conflict) {
-          conflicts.push({
-            title: conflict.title,
-            ratingKey: conflict.ratingKey,
-          });
-        }
-      }
-
-      return res.status(200).json({ values, conflicts });
+      return res.status(200).json({
+        values,
+        existingTitles,
+        mediaType: library.type === 'show' ? 'tv' : 'movie',
+      });
     } catch (error) {
       logger.error('Failed to discover library attributes', {
         label: 'PlexLibraryAttributes',

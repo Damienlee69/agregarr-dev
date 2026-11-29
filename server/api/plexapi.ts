@@ -100,6 +100,7 @@ export interface PlexMetadata {
   parentIndex?: number;
   leafCount: number;
   viewedLeafCount: number;
+  childCount?: number;
   userRating?: number;
   addedAt: number;
   updatedAt: number;
@@ -1394,7 +1395,12 @@ class PlexAPI {
         'X-Plex-Container-Size': `0`,
       },
     });
-    const items = response.MediaContainer?.Metadata || [];
+    if (!response?.MediaContainer) {
+      throw new Error(
+        `Plex returned no MediaContainer for collection ${collectionRatingKey}`
+      );
+    }
+    const items = response.MediaContainer.Metadata || [];
     return items.map((item: PlexCollectionItem) => item.ratingKey);
   }
 
@@ -1822,8 +1828,9 @@ class PlexAPI {
           }
         }
 
-        // Check if label already exists
-        if (existingLabels.includes(label)) {
+        if (
+          existingLabels.some((l) => l.toLowerCase() === label.toLowerCase())
+        ) {
           logger.debug('Label already exists on item', {
             label: 'Plex API',
             ratingKey,

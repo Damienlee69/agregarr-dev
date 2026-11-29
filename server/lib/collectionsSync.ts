@@ -3,12 +3,18 @@ import collectionSyncProgress from '@server/lib/collections/CollectionSyncProgre
 import { extractErrorMessage } from '@server/lib/collections/core/CollectionUtilities';
 import { ensureSeerrIgnorePatterns } from '@server/lib/placeholders/seerrIgnorePatterns';
 import posterizarrTriggerJob from '@server/lib/posterizarrTrigger';
+import rotationApply, {
+  markVerified,
+} from '@server/lib/rotation/rotationApply';
+import rotationGroupService from '@server/lib/rotation/RotationGroupService';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { CollectionCleanupService } from './collections/services/CollectionCleanupService';
 import { collectionSyncService } from './collections/services/CollectionSyncService';
 
 // MAIN COLLECTIONS SYNC SERVICE
+
+const INDIVIDUAL_SYNC_WAIT_MS = 2 * 60 * 60 * 1000;
 
 class CollectionsSync {
   public running = false;
@@ -60,6 +66,11 @@ class CollectionsSync {
 
   public cancel(): void {
     this.cancelled = true;
+    this.rerunRequested = false;
+    if (this.queuedRunTimer) {
+      clearTimeout(this.queuedRunTimer);
+      this.queuedRunTimer = null;
+    }
     collectionSyncService.cancel();
   }
 
@@ -211,7 +222,57 @@ class CollectionsSync {
     }
   }
 
-  public async run(): Promise<void> {
+  private rerunRequested = false;
+  private queuedRunTimer: NodeJS.Timeout | null = null;
+
+  public requestRunAfterCurrent(): void {
+    this.rerunRequested = true;
+  }
+
+  public async run(queued = false): Promise<void | 'skipped'> {
+    if (this.running || this.pending) {
+      if (queued) this.rerunRequested = true;
+      logger.warn('Collections Sync is already running, skipping this run', {
+        label: 'Collections Sync',
+      });
+      return 'skipped';
+    }
+    let result: void | 'skipped';
+    try {
+      result = await this.runClaimed();
+    } catch (error) {
+      // A throw before the try/finally in runClaimed would otherwise leave the claim stuck and block every later sync
+      this.pending = false;
+      if (this.running) {
+        this.running = false;
+        const { IndividualCollectionScheduler } = await import(
+          '@server/lib/collections/services/IndividualCollectionScheduler'
+        );
+        IndividualCollectionScheduler.setFullSyncRunning(false);
+      }
+      throw error;
+    } finally {
+      const retryLater = queued && result === 'skipped' && !this.cancelled;
+      if (this.rerunRequested || retryLater) {
+        this.rerunRequested = false;
+        this.queuedRunTimer = setTimeout(
+          () => {
+            this.queuedRunTimer = null;
+            this.run(true).catch((error) => {
+              logger.error('Queued collections sync failed', {
+                label: 'Collections Sync',
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          },
+          retryLater ? 30_000 : 0
+        );
+      }
+    }
+    return result;
+  }
+
+  private async runClaimed(): Promise<void | 'skipped'> {
     // This check and the pending claim below are deliberately synchronous.
     // Posterizarr enqueue performs the inverse check, so only one side can win
     // before either path reaches its first await.
@@ -220,7 +281,7 @@ class CollectionsSync {
         'Posterizarr item triggers are running or queued, skipping this Collections Sync; retry manually or wait for the next scheduled run',
         { label: 'Collections Sync' }
       );
-      return;
+      return 'skipped';
     }
 
     // Mark pending (not running) so the UI shows the waiting state without the
@@ -229,6 +290,8 @@ class CollectionsSync {
     // Overlay Application, which waits on collectionsSync.status.running.
     this.pending = true;
     this.cancelled = false;
+    // This run satisfies any request made before it claimed
+    this.rerunRequested = false;
 
     // Check if discovery is running to prevent race conditions
     const { discoveryService } = await import(
@@ -310,6 +373,28 @@ class CollectionsSync {
       return;
     }
 
+    if (rotationGroupService.hasGroups() && rotationApply.status.running) {
+      logger.info('Rotation apply is running, waiting for completion...', {
+        label: 'Rotation',
+      });
+      const waitStart = Date.now();
+      while (rotationApply.status.running && !this.cancelled) {
+        if (Date.now() - waitStart > 120000) {
+          logger.warn(
+            'Rotation apply is still running after 120s, continuing with the sync',
+            { label: 'Rotation' }
+          );
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+    }
+
+    if (this.cancelled) {
+      this.pending = false;
+      return;
+    }
+
     // Wait for any running individual collection syncs to complete
     const { IndividualCollectionScheduler } = await import(
       '@server/lib/collections/services/IndividualCollectionScheduler'
@@ -335,7 +420,19 @@ class CollectionsSync {
         }
       );
 
-      await IndividualCollectionScheduler.waitForIndividualSyncsToComplete();
+      const cleared =
+        await IndividualCollectionScheduler.waitForIndividualSyncsToComplete(
+          () => this.cancelled,
+          INDIVIDUAL_SYNC_WAIT_MS
+        );
+      if (!cleared && !this.cancelled) {
+        logger.warn(
+          'Individual collection syncs did not finish in time, skipping this Collections Sync',
+          { label: 'Collections Sync' }
+        );
+        this.pending = false;
+        return 'skipped';
+      }
     }
 
     if (this.cancelled) {
@@ -407,6 +504,23 @@ class CollectionsSync {
       collectionSyncProgress.setDetail('Refreshing external data...');
       await this.refreshExternalData(plexClient);
 
+      let rotationSeqs: Record<string, number> | undefined;
+      if (rotationGroupService.hasEnabledGroups()) {
+        try {
+          const pass = rotationGroupService.runPass({
+            syncRunId: new Date(startTime).toISOString(),
+          });
+          if (pass.saved) await rotationGroupService.settlePositions();
+          rotationSeqs = rotationGroupService.captureSeqs();
+        } catch (error) {
+          logger.error('Rotation pass failed, continuing the sync', {
+            label: 'Rotation',
+            errorMessage:
+              error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
       // Transition to processing phase — total set by syncAllConfigurations
       collectionSyncProgress.setPhase('processing');
 
@@ -455,6 +569,17 @@ class CollectionsSync {
         this.setStage(stage);
       });
       plexClient.recordPhaseTime('ordering', Date.now() - orderingPhaseStart);
+      if (!this.cancelled && rotationSeqs) {
+        try {
+          await markVerified(plexClient, rotationSeqs);
+        } catch (error) {
+          logger.warn('Could not verify rotation in Plex', {
+            label: 'Rotation',
+            errorMessage:
+              error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
 
       // Clean up orphaned collections after sync completes
       this.setStage('Cleaning up orphaned collections...');
@@ -581,21 +706,7 @@ class CollectionsSync {
 
       const duration = Date.now() - startTime;
 
-      // Randomize home order for collections with randomizeHomeOrder enabled
-      try {
-        this.setStage('Randomizing home order...');
-        collectionSyncProgress.setDetail('Randomizing home order...');
-        const randomizeHomeOrder = (
-          await import('@server/lib/randomizeHomeOrder')
-        ).default;
-        await randomizeHomeOrder.run();
-      } catch (error) {
-        logger.warn('Failed to randomize home order', {
-          label: 'Collections Sync',
-          error: error instanceof Error ? error.message : String(error),
-        });
-        // Don't fail the sync if randomization fails
-      }
+      await this.randomizeHomeOrderStep();
 
       const writeSummary = plexClient.getWriteSummary();
       logger.info(
@@ -675,6 +786,22 @@ class CollectionsSync {
    * Remove collections for items that are no longer requested
    * Delegates to CollectionCleanupService
    */
+  private async randomizeHomeOrderStep(): Promise<void> {
+    try {
+      this.setStage('Randomizing home order...');
+      collectionSyncProgress.setDetail('Randomizing home order...');
+      const randomizeHomeOrder = (
+        await import('@server/lib/randomizeHomeOrder')
+      ).default;
+      await randomizeHomeOrder.run({ fromCollectionsSync: true });
+    } catch (error) {
+      logger.warn('Failed to randomize home order', {
+        label: 'Collections Sync',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   public async cleanupCollections(): Promise<void> {
     const plexClient = await this.getPlexClient();
     await this.cleanupService.cleanupCollections(plexClient);

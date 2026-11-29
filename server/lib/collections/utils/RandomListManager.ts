@@ -627,8 +627,16 @@ https://letterboxd.com/dave/list/imdb-top-250/
     configId?: string
   ): Promise<string | null> {
     const urls = await this.getRandomUrls(sourceType, targetMediaType);
+    const userConfig = this.readConfig(sourceType);
+    const hasUserUrls =
+      userConfig.enabled &&
+      this.applyExclusions(sourceType, userConfig.urls, userConfig.excludes)
+        .length > 0;
     const usesLibraryPool =
-      sourceType === 'tmdb' && !!libraryCache && targetMediaType === 'movie';
+      sourceType === 'tmdb' &&
+      !!libraryCache &&
+      targetMediaType === 'movie' &&
+      !hasUserUrls;
     const warnNoUrls = () =>
       logger.warn(`No random URLs available for source type: ${sourceType}`, {
         label: 'RandomListManager',
@@ -1273,9 +1281,7 @@ https://letterboxd.com/dave/list/imdb-top-250/
       const movieTmdbIds = new Set<number>();
       for (const libraryKey of Object.keys(libraryCache)) {
         for (const item of libraryCache[libraryKey]) {
-          if (!item.Guid) continue;
-          const hasTvdb = item.Guid.some((g) => g.id.startsWith('tvdb://'));
-          if (hasTvdb) continue;
+          if (!item.Guid || item.type !== 'movie') continue;
           for (const guid of item.Guid) {
             if (guid.id.startsWith('tmdb://')) {
               const id = parseInt(guid.id.replace('tmdb://', ''), 10);

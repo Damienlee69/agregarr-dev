@@ -40,6 +40,7 @@ import postersRoutes from './posters';
 import preExistingRoutes from './preexisting';
 import ratingsRoutes from './ratings';
 import reorderRoutes from './reorder';
+import rotationGroupsRoutes from './rotationGroups';
 import searchRoutes from './search';
 import sourceColorsRoutes from './sourceColors';
 import traktOAuthRoutes from './trakt-oauth';
@@ -112,6 +113,10 @@ router.get('/status/appdata', (_req, res) => {
     appData: appDataStatus(),
     appDataPath: appDataPath(),
   });
+});
+
+router.get('/status/timezone', isAuthenticated(), (_req, res) => {
+  return res.status(200).json({ tz: process.env.TZ || 'UTC' });
 });
 
 router.get('/status/health', isAuthenticated(), (_req, res) => {
@@ -211,6 +216,7 @@ router.use('/plex', isAuthenticated(), searchRoutes);
 router.use('/posters', isAuthenticated(), postersRoutes);
 router.use('/posterizarr', isAuthenticated(), posterizarrRoutes);
 router.use('/preexisting', isAuthenticated(), preExistingRoutes);
+router.use('/rotation-groups', isAuthenticated(), rotationGroupsRoutes);
 router.use('/ratings', isAuthenticated(), ratingsRoutes);
 router.use('/reorder', isAuthenticated(), reorderRoutes);
 router.use('/service', isAuthenticated(), serviceRoutes);

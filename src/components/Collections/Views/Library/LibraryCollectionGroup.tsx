@@ -17,6 +17,9 @@ import {
 import Badge from '@app/components/Common/Badge';
 import Button from '@app/components/Common/Button';
 import ConfirmButton from '@app/components/Common/ConfirmButton';
+import RotationBadge from '@app/components/Rotation/RotationBadge';
+import { homeRowAction } from '@app/components/Rotation/utils';
+import useRotationMembership from '@app/hooks/rotation/useRotationMembership';
 import type {
   CollectionFormConfig,
   FormConfigType,
@@ -25,6 +28,8 @@ import type {
 import {
   agregarrOwnsSortTitle,
   normalizeArticleForDisplay,
+  pendingCollectionName,
+  plexTitleTemplate,
 } from '@app/utils/collections/sortTitle';
 import {
   closestCenter,
@@ -50,12 +55,14 @@ import {
   PencilSquareIcon,
   TrashIcon,
 } from '@heroicons/react/24/solid';
+import { placeholdersEnabled } from '@server/constants/placeholders';
 import type {
   PlexHubConfig,
   PreExistingCollectionConfig,
 } from '@server/lib/settings';
 import { ArrowsCrossingIcon } from '@sidekickicons/react/24/solid';
 import axios from 'axios';
+import Link from 'next/link';
 import React, { useEffect, useMemo, useState } from 'react';
 import { defineMessages, FormattedMessage, useIntl } from 'react-intl';
 import { useToasts } from 'react-toast-notifications';
@@ -68,6 +75,16 @@ const messages = defineMessages({
   itemCount: '{count} {count, plural, one {item} other {items}}',
   bulkEdit: 'Bulk Edit',
   collectionSyncStarted: 'Sync started',
+  slotRowTitle: '{group}, slot {index} of {total}',
+  slotRowNow: 'Showing now: {name}',
+  manageRotation: 'Manage rotation',
+  collectionSynced: 'Collection synced',
+  collectionSyncedRenameFailed:
+    'Collection synced, but the title was not renamed. Check the logs for details.',
+  suffixRenameFailed: 'Rename failed',
+  suffixRenameFailedHint:
+    'The last sync could not rename this collection in Plex: the new name is already used in this library, or Plex refused it. Check the logs.',
+  plexTitle: 'Plex title: {template}',
   userCollectionPositionWarning:
     'Library Recommended is enabled. This will show one collection per user on the Recommended screen. To avoid blocking other content, place this at the bottom of the list, or use Users Home only.',
 });
@@ -220,15 +237,20 @@ interface SortableItemProps {
   onPromotePreExisting?: (config: PreExistingCollectionConfig) => Promise<void>;
   onDemotePreExisting?: (config: PreExistingCollectionConfig) => Promise<void>;
   activeTab: 'home' | 'recommended' | 'library' | 'inactive' | 'unmanaged';
-  onIndividualSync?: (collectionId: string) => Promise<void>;
+  onIndividualSync?: (
+    collectionId: string,
+    configType: 'collection' | 'preExisting'
+  ) => Promise<void>;
   isSyncing?: boolean;
   isLast?: boolean;
+  libraryType: Library['type'];
 }
 
 const SortableItem = ({
   config,
   configType,
   isLast,
+  libraryType,
   onEditCollection,
   onEditHub,
   onEditPreExisting,
@@ -246,6 +268,18 @@ const SortableItem = ({
   const isHub = configType === 'hub';
   const isPreExisting = configType === 'preExisting';
   const isCollection = configType === 'collection';
+
+  const { map: rotationMap } = useRotationMembership();
+  const membership = isHub
+    ? undefined
+    : rotationMap[`${configType}:${config.id}`];
+  const isSlotRow = Boolean(membership?.showing);
+  const rowAction = homeRowAction(
+    configType,
+    isSlotRow,
+    Boolean(membership),
+    activeTab
+  );
 
   // Check actual linking status for all config types
   const isLinked = Boolean(config.isLinked);
@@ -310,7 +344,7 @@ const SortableItem = ({
     // Use consistent hub styling for both hubs and collections
     return `${baseClasses} border-gray-800 bg-stone-900/60 ${
       isDragging ? 'border-orange-500 bg-stone-800/60' : 'hover:bg-stone-900/80'
-    }`;
+    }${isSlotRow ? ' border-l-2 border-l-orange-500' : ''}`;
   };
 
   return (
@@ -346,7 +380,13 @@ const SortableItem = ({
                 isExcludedFromOrdering ? 'text-gray-500' : 'text-white'
               }`}
             >
-              {config.name === 'DYNAMIC_RANDOM_TITLE' ? (
+              {membership && isSlotRow ? (
+                intl.formatMessage(messages.slotRowTitle, {
+                  group: membership.groupName,
+                  index: (membership.slotIndex ?? 0) + 1,
+                  total: membership.slotCount,
+                })
+              ) : config.name === 'DYNAMIC_RANDOM_TITLE' ? (
                 <em>{intl.formatMessage(messages.titleWillUpdate)}</em>
               ) : isCollection &&
                 (config as CollectionFormConfig).type === 'tmdb' &&
@@ -369,7 +409,15 @@ const SortableItem = ({
                   'Auto Director Collections'
                 )
               ) : (
-                config.name || 'Unnamed Collection'
+                (isPreExisting
+                  ? pendingCollectionName(
+                      config.name,
+                      (config as PreExistingCollectionConfig)
+                        .collectionSuffixMode,
+                      (config as PreExistingCollectionConfig)
+                        .collectionSuffixRenameFailed
+                    )
+                  : config.name) || 'Unnamed Collection'
               )}
             </h5>
             {/* Greyed out indicator for Recommended tab - inline with title */}
@@ -385,12 +433,43 @@ const SortableItem = ({
                 </Badge>
               )}
           </div>
+          {/* Plex titles come from the template, not the name above. */}
+          {isCollection &&
+            (() => {
+              const template = plexTitleTemplate(
+                config as CollectionFormConfig,
+                libraryType
+              );
+              return template ? (
+                <div className="-mt-1 mb-2 text-xs text-gray-400">
+                  {intl.formatMessage(messages.plexTitle, { template })}
+                </div>
+              ) : null;
+            })()}
+
+          {membership && isSlotRow && (
+            <div className="mb-2 text-sm text-gray-400">
+              {intl.formatMessage(messages.slotRowNow, { name: config.name })}
+            </div>
+          )}
 
           {/* Enhanced Badges - native type implementation */}
           <div className="flex flex-wrap items-center gap-2">
             {/* Collection Type Badge - Removed for Agregarr collections */}
             {isHub && <PlexDefaultBadge />}
             {isPreExisting && <PreExistingBadge />}
+            {membership && <RotationBadge membership={membership} />}
+            {isPreExisting &&
+              (config as PreExistingCollectionConfig)
+                .collectionSuffixRenameFailed && (
+                <span
+                  title={intl.formatMessage(messages.suffixRenameFailedHint)}
+                >
+                  <Badge badgeType="warning" className="!bg-opacity-40">
+                    {intl.formatMessage(messages.suffixRenameFailed)}
+                  </Badge>
+                </span>
+              )}
 
             {/* Enhanced Source & Subtype Badge (for regular collections only) */}
             {isCollection && (config as CollectionFormConfig).type && (
@@ -435,9 +514,9 @@ const SortableItem = ({
             {/* Placeholders Badge - Shows when create placeholders is enabled for collections */}
             {isCollection && (
               <PlaceholdersBadge
-                createPlaceholdersForMissing={
-                  (config as CollectionFormConfig).createPlaceholdersForMissing
-                }
+                createPlaceholdersForMissing={placeholdersEnabled(
+                  config as CollectionFormConfig
+                )}
               />
             )}
 
@@ -493,7 +572,15 @@ const SortableItem = ({
         <SyncStatus
           needsSync={config.needsSync}
           isActive={config.isActive}
-          onIndividualSync={isCollection ? onIndividualSync : undefined}
+          onIndividualSync={
+            onIndividualSync && (isCollection || isPreExisting)
+              ? (id: string) =>
+                  onIndividualSync(
+                    id,
+                    isCollection ? 'collection' : 'preExisting'
+                  )
+              : undefined
+          }
           collectionId={config.id}
           isSyncing={isSyncing}
           lastSyncedAt={config.lastSyncedAt}
@@ -620,8 +707,7 @@ const SortableItem = ({
             </>
           )}
 
-        {isCollection ? (
-          // Full delete for Agregarr collections
+        {rowAction === 'delete' && (
           <ConfirmButton
             confirmText="Delete"
             buttonSize="sm"
@@ -630,18 +716,26 @@ const SortableItem = ({
           >
             <TrashIcon className="h-4 w-4" />
           </ConfirmButton>
-        ) : (
-          // Hide button for hubs and pre-existing collections
-          activeTab !== 'inactive' && (
-            <ConfirmButton
-              confirmText="Hide"
-              buttonSize="sm"
-              buttonType="primary"
-              onClick={() => onHide(config)}
-            >
-              <TrashIcon className="h-4 w-4" />
-            </ConfirmButton>
-          )
+        )}
+        {rowAction === 'manage' && membership && (
+          <Link
+            href={`/rotation/edit?id=${encodeURIComponent(membership.groupId)}`}
+            legacyBehavior
+          >
+            <a className="whitespace-nowrap text-sm text-orange-400 hover:text-orange-300">
+              {intl.formatMessage(messages.manageRotation)}
+            </a>
+          </Link>
+        )}
+        {rowAction === 'hide' && (
+          <ConfirmButton
+            confirmText="Hide"
+            buttonSize="sm"
+            buttonType="primary"
+            onClick={() => onHide(config)}
+          >
+            <TrashIcon className="h-4 w-4" />
+          </ConfirmButton>
         )}
       </div>
     </div>
@@ -673,6 +767,7 @@ const LibraryCollectionGroup = ({
 
   // SWR revalidation hook for refreshing collection data after sync
   const { mutate: revalidateCollections } = useSWR('/api/v1/collections');
+  const { mutate: revalidatePreExisting } = useSWR('/api/v1/preexisting');
 
   // Sort the way Plex will, with the server's article normalization.
   const { data: plexSettings } = useSWR<{
@@ -712,8 +807,46 @@ const LibraryCollectionGroup = ({
   }, [collections, syncingIds, addToast]);
 
   // Handle individual collection sync
-  const handleIndividualSync = async (collectionId: string) => {
+  const handleIndividualSync = async (
+    collectionId: string,
+    configType: 'collection' | 'preExisting'
+  ) => {
     setSyncingIds((prev) => new Map(prev).set(collectionId, Date.now()));
+
+    // Pre-existing syncs are quick enough for the route to finish before it answers.
+    if (configType === 'preExisting') {
+      try {
+        const { data } = await axios.post<{ renameFailed?: boolean }>(
+          `/api/v1/preexisting/${collectionId}/sync`
+        );
+        await revalidatePreExisting();
+        addToast(
+          intl.formatMessage(
+            data?.renameFailed
+              ? messages.collectionSyncedRenameFailed
+              : messages.collectionSynced
+          ),
+          {
+            appearance: data?.renameFailed ? 'warning' : 'success',
+            autoDismiss: true,
+          }
+        );
+      } catch (error) {
+        addToast(
+          `Failed to sync collection: ${
+            error instanceof Error ? error.message : 'Unknown error'
+          }`,
+          { appearance: 'error', autoDismiss: true }
+        );
+      } finally {
+        setSyncingIds((prev) => {
+          const next = new Map(prev);
+          next.delete(collectionId);
+          return next;
+        });
+      }
+      return;
+    }
 
     try {
       await axios.post(`/api/v1/collections/${collectionId}/sync`);
@@ -1017,6 +1150,7 @@ const LibraryCollectionGroup = ({
                       config={config}
                       configType={type}
                       isLast={index === allConfigs.length - 1}
+                      libraryType={library.type}
                       onEditCollection={onEditCollection}
                       onEditHub={onEditHub}
                       onEditPreExisting={onEditPreExisting}

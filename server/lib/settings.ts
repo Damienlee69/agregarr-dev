@@ -1,12 +1,18 @@
+import type { CollectionSuffixMode } from '@server/constants/sortTitle';
 import { getRepository } from '@server/datasource';
 import { OverlayLibraryConfig } from '@server/entity/OverlayLibraryConfig';
 import { defaultHubConfigService } from '@server/lib/collections/services/DefaultHubConfigService';
 import { preExistingCollectionConfigService } from '@server/lib/collections/services/PreExistingCollectionConfigService';
+import type { RotationGroup } from '@server/lib/rotation/types';
 import logger from '@server/logger';
 import {
   collectSecretValues,
   registerLogSecrets,
 } from '@server/utils/logRedaction';
+import {
+  supportsTargetUser,
+  withoutTargetUser,
+} from '@server/utils/targetUserSupport';
 import { randomBytes, randomUUID } from 'crypto';
 import fs from 'fs';
 import { merge } from 'lodash';
@@ -272,9 +278,9 @@ export interface CollectionConfig {
   readonly enableCustomTheme?: boolean; // Enable custom theme sync to Plex
   // Placeholder settings (for createPlaceholdersForMissing feature)
   readonly createPlaceholdersForMissing?: boolean; // If true, create placeholder files in Plex for missing items instead of auto-requesting
-  readonly placeholderReleasedDays?: number; // Days to keep released items with overlay (default: 7). After this window, original posters are restored.
+  readonly placeholderReleasedDays?: number; // Creation window in days for already-released items; 0 = unreleased only (default: 14)
   readonly placeholderSkipEstimatedDates?: boolean; // Skip movies whose release date is the cinema date plus 90 days
-  readonly placeholderDaysAhead?: number; // Number of days to look ahead for release dates (default: 360)
+  readonly placeholderDaysAhead?: number; // Number of days to look ahead for release dates (default: 90)
   readonly includeAllReleasedItems?: boolean; // If true, include all released items regardless of release date (default: true for new configs)
   // Placeholder filter settings (independent of auto-request filters)
   readonly placeholderMinimumYear?: number;
@@ -446,6 +452,8 @@ export interface PreExistingCollectionConfig {
   sortTitleArticleNormalized?: boolean; // True while this collection's sortTitle is an article-normalized value Agregarr wrote. Lets 'off' restore the natural title on the next sync instead of leaving the previous mode's value stranded
   sortTitleOverride?: string; // User-provided sort title written verbatim to Plex (blank = auto)
   sortTitleOverrideIsFullTitle?: boolean; // Set when the override was written through the Sort Title field, which accepts a complete title. Absent on anything saved earlier, which always had the collection name appended - see buildSortTitleFromOverride
+  collectionSuffixMode?: CollectionSuffixMode; // " Collection" suffix on the Plex title: absent or 'leave' never renames
+  collectionSuffixRenameFailed?: boolean; // Set by the sync when the last rename was skipped or refused; the stored name is then what Plex has
   randomizeHomeOrder?: boolean; // If true, randomize position amongst other randomized items on home screen
   visibilityConfig: {
     usersHome: boolean;
@@ -514,6 +522,7 @@ export interface PlexSettings {
   collectionConfigs?: CollectionConfig[]; // Agregarr-created collections
   hubConfigs?: PlexHubConfig[]; // Plex built-in hub configurations
   preExistingCollectionConfigs?: PreExistingCollectionConfig[]; // Pre-existing Plex collections discovered by hub discovery
+  rotationGroups?: RotationGroup[]; // Absent until the first rotation group exists
   autoEmptyTrash?: boolean; // Auto-empty Plex trash after placeholder cleanup (default: true)
   // A-Z sort titles only; promoted collections are always positional. Default 'off'.
   sortTitleArticleHandling?: 'strip' | 'moveToEnd' | 'off';
@@ -698,11 +707,13 @@ export interface MainSettings {
   apiKey: string;
   // Gates the unauthenticated /plex-webhook route; not the admin apiKey, which grants full API access
   plexWebhookToken: string;
+  placeholderSwapOnPlexWebhook?: boolean;
   applicationTitle: string;
   applicationUrl: string;
   csrfProtection: boolean;
   localLogin: boolean;
   newPlexLogin: boolean;
+  allowedPlexUserIds?: number[]; // Plex IDs of non-owner users allowed to sign in
   trustProxy: boolean;
   locale: string;
   tmdbLanguage?: string; // Language for TMDB API calls (poster metadata, etc.) - defaults to 'en'
@@ -816,9 +827,103 @@ interface AllSettings {
 const SETTINGS_PATH = process.env.CONFIG_DIRECTORY
   ? `${process.env.CONFIG_DIRECTORY}/settings.json`
   : path.join(__dirname, '../../config/settings.json');
+const SETTINGS_BACKUP_PATH = `${SETTINGS_PATH}.last-good`;
+
+const parseSettings = (raw: string): AllSettings | undefined => {
+  if (!raw.trim()) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+};
+
+// The temp file can't be created here (read-only directory); ENOSPC or EIO must not fall back
+const CANNOT_CREATE_TMP = new Set(['EACCES', 'EROFS', 'EPERM', 'EBUSY']);
+
+let backupWarned = false;
+
+type FileAttrs = { mode: number; uid: number; gid: number };
+
+const fileAttrs = (file: string): FileAttrs | undefined => {
+  try {
+    const { mode, uid, gid } = fs.statSync(file);
+    return { mode: mode & 0o7777, uid, gid };
+  } catch {
+    return undefined;
+  }
+};
+
+const writeAndSync = (fd: number, contents: string): void => {
+  try {
+    fs.writeFileSync(fd, contents);
+    fs.ftruncateSync(fd, Buffer.byteLength(contents));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+};
+
+// Overwrite without truncating first, so a failed write can't leave an empty file
+const writeInPlace = (file: string, contents: string): void =>
+  writeAndSync(fs.openSync(file, fs.existsSync(file) ? 'r+' : 'wx'), contents);
+
+// A plain write truncates first, so an interrupted save used to leave an empty file
+const writeFileDurably = (
+  target: string,
+  contents: string,
+  attrs = fileAttrs(target)
+): void => {
+  // Write beside a symlink's target so the link itself is kept
+  const file = fs.existsSync(target) ? fs.realpathSync(target) : target;
+  const tmpPath = `${file}.tmp`;
+  let fd: number;
+  try {
+    fd = fs.openSync(tmpPath, 'w');
+  } catch (e) {
+    if (!CANNOT_CREATE_TMP.has((e as NodeJS.ErrnoException).code ?? '')) {
+      throw e;
+    }
+    writeInPlace(file, contents);
+    return;
+  }
+  try {
+    if (attrs) {
+      // Keep the mode and owner; a new file would belong to the process user (root without PUID)
+      try {
+        fs.fchmodSync(fd, attrs.mode);
+        fs.fchownSync(fd, attrs.uid, attrs.gid);
+      } catch {
+        /* best effort */
+      }
+    }
+    writeAndSync(fd, contents);
+  } catch (e) {
+    fs.rmSync(tmpPath, { force: true });
+    throw e;
+  }
+  try {
+    fs.renameSync(tmpPath, file);
+  } catch {
+    // The file can be rewritten but not replaced (single-file bind mount, some network shares)
+    fs.rmSync(tmpPath, { force: true });
+    writeInPlace(file, contents);
+    return;
+  }
+  let dir: number | undefined;
+  try {
+    dir = fs.openSync(path.dirname(file), 'r');
+    fs.fsyncSync(dir);
+  } catch {
+    /* not every platform can fsync a directory */
+  } finally {
+    if (dir !== undefined) fs.closeSync(dir);
+  }
+};
 
 class Settings {
   private data: AllSettings;
+  private loaded = false;
 
   constructor(initialSettings?: AllSettings) {
     this.data = {
@@ -826,11 +931,12 @@ class Settings {
       main: {
         apiKey: '',
         plexWebhookToken: '',
+        placeholderSwapOnPlexWebhook: false,
         applicationTitle: 'Agregarr',
         applicationUrl: '',
         csrfProtection: false,
         localLogin: false,
-        newPlexLogin: true,
+        newPlexLogin: false,
         trustProxy: false,
         locale: 'en',
         tmdbLanguage: 'en',
@@ -1099,6 +1205,63 @@ class Settings {
     this.save();
   }
 
+  /**
+   * One-time: allow the non-owner Plex users who already exist, so nobody
+   * signed in at upgrade time loses access. Later removals are never re-added.
+   */
+  public migrateSeedAllowedPlexUsers(existingPlexIds: number[]): void {
+    const migrationId = 'seed-allowed-plex-users';
+
+    if (!this.data.completedMigrations) {
+      this.data.completedMigrations = [];
+    }
+
+    if (this.data.completedMigrations.includes(migrationId)) {
+      return;
+    }
+
+    if (!this.data.main.allowedPlexUserIds?.length) {
+      this.data.main.allowedPlexUserIds = Array.from(new Set(existingPlexIds));
+      logger.info('Allowed existing Plex users to keep signing in', {
+        label: 'Settings Migration',
+        count: this.data.main.allowedPlexUserIds.length,
+      });
+    }
+
+    this.data.completedMigrations.push(migrationId);
+    this.save();
+  }
+
+  /**
+   * Rewrite minute steps of 60 or more, which fire hourly, to the hour step they were meant as
+   */
+  public migrateJobMinuteSteps(): void {
+    const migrationId = 'job-minute-steps-to-hours';
+
+    if (!this.data.completedMigrations) {
+      this.data.completedMigrations = [];
+    }
+    if (this.data.completedMigrations.includes(migrationId)) {
+      return;
+    }
+
+    for (const [jobId, job] of Object.entries(this.data.jobs ?? {})) {
+      const fixed = rewriteMinuteStepCron(job.schedule);
+      if (fixed) {
+        logger.info(
+          `Rewrote job ${jobId} schedule ${job.schedule} to ${fixed}`,
+          {
+            label: 'Settings Migration',
+          }
+        );
+        job.schedule = fixed;
+      }
+    }
+
+    this.data.completedMigrations.push(migrationId);
+    this.save();
+  }
+
   get main(): MainSettings {
     if (!this.data.main.apiKey) {
       this.data.main.apiKey = this.generateApiKey();
@@ -1304,24 +1467,90 @@ class Settings {
   public load(overrideSettings?: AllSettings): Settings {
     if (overrideSettings) {
       this.data = overrideSettings;
+      this.loaded = true;
       registerLogSecrets(collectSecretValues(this.data));
       return this;
     }
 
-    if (!fs.existsSync(SETTINGS_PATH)) {
-      this.save();
-    }
-    const data = fs.readFileSync(SETTINGS_PATH, 'utf-8');
+    // lstat so a broken symlink counts as unreadable, not as deleted
+    const exists = !!fs.lstatSync(SETTINGS_PATH, { throwIfNoEntry: false });
+    const data = fs.existsSync(SETTINGS_PATH)
+      ? fs.readFileSync(SETTINGS_PATH, 'utf-8')
+      : '';
+    let parsed = parseSettings(data);
 
-    if (data) {
-      this.data = merge(this.data, JSON.parse(data));
+    if (!parsed && this.loaded) {
+      // Memory is current after the first load; never merge an older copy into it
+      logger.warn(
+        'settings.json is missing, empty or unreadable - rewriting it from memory',
+        { label: 'Settings' }
+      );
       this.save();
+      return this;
     }
+    if (!parsed && !exists && fs.existsSync(SETTINGS_BACKUP_PATH)) {
+      // Deleting settings.json is how people reset; keep the old settings instead of overwriting them
+      const kept = `${SETTINGS_PATH}.before-reset-${Date.now()}`;
+      fs.copyFileSync(SETTINGS_BACKUP_PATH, kept);
+      logger.warn('settings.json is missing - starting with defaults', {
+        label: 'Settings',
+        previousSettings: kept,
+      });
+    } else if (!parsed && fs.existsSync(SETTINGS_BACKUP_PATH)) {
+      parsed = parseSettings(fs.readFileSync(SETTINGS_BACKUP_PATH, 'utf-8'));
+      if (!parsed) {
+        throw new Error(
+          `settings.json and ${SETTINGS_BACKUP_PATH} are both unreadable - refusing to overwrite them`
+        );
+      }
+      if (data.trim()) {
+        fs.copyFileSync(
+          SETTINGS_PATH,
+          `${SETTINGS_PATH}.corrupt-${Date.now()}`
+        );
+      }
+      logger.error(
+        'settings.json is empty or unreadable - restoring the last good copy',
+        {
+          label: 'Settings',
+          backup: SETTINGS_BACKUP_PATH,
+          backupSavedAt: fs.statSync(SETTINGS_BACKUP_PATH).mtime.toISOString(),
+        }
+      );
+    } else if (!parsed && data.trim()) {
+      throw new Error(
+        `settings.json is not valid JSON and no ${SETTINGS_BACKUP_PATH} exists - refusing to overwrite it`
+      );
+    }
+
+    if (parsed) {
+      this.data = merge(this.data, parsed);
+    }
+    this.save();
+    this.loaded = true;
     return this;
   }
 
   public save(): void {
-    fs.writeFileSync(SETTINGS_PATH, JSON.stringify(this.data, undefined, ' '));
+    const contents = JSON.stringify(this.data, undefined, ' ');
+    writeFileDurably(SETTINGS_PATH, contents);
+    try {
+      // The backup holds the same secrets, so it gets the same owner and permissions
+      writeFileDurably(
+        SETTINGS_BACKUP_PATH,
+        contents,
+        fileAttrs(SETTINGS_PATH)
+      );
+      backupWarned = false;
+    } catch (e) {
+      if (!backupWarned) {
+        backupWarned = true;
+        logger.warn('Could not write the settings backup copy', {
+          label: 'Settings',
+          error: e instanceof Error ? e.message : String(e),
+        });
+      }
+    }
     registerLogSecrets(collectSecretValues(this.data));
   }
 
@@ -2055,6 +2284,33 @@ class Settings {
    * Prevents conflict with plex-collections-sync which runs at midnight
    * This is a one-time migration for users upgrading from older versions
    */
+  public stripUnsupportedTargetUsers(): void {
+    const plex = this.data.plex;
+    let changed = 0;
+    const strip = <T extends object>(config: T, keep: boolean): T => {
+      if (keep || !('targetUserId' in config || 'targetUserLabel' in config))
+        return config;
+      changed++;
+      return withoutTargetUser(config);
+    };
+    if (plex.collectionConfigs)
+      plex.collectionConfigs = plex.collectionConfigs.map((c) =>
+        strip(c, supportsTargetUser(c.type, c.subtype))
+      );
+    if (plex.hubConfigs)
+      plex.hubConfigs = plex.hubConfigs.map((c) => strip(c, false));
+    if (plex.preExistingCollectionConfigs)
+      plex.preExistingCollectionConfigs = plex.preExistingCollectionConfigs.map(
+        (c) => strip(c, false)
+      );
+    if (changed === 0) return;
+    logger.info(
+      `Removed Target User from ${changed} config(s) whose type does not support it`,
+      { label: 'Settings Migration' }
+    );
+    this.save();
+  }
+
   public migrateOverlayJobSchedule(): void {
     const migrationId = 'overlay-job-schedule-fix';
 
@@ -2390,6 +2646,12 @@ export const SYNC_SCHEDULE_PRESETS = [
   { key: '6m', label: 'Every 6 months', intervalHours: 4320 }, // ~180 days
   { key: '1y', label: 'Once yearly', intervalHours: 8760 }, // ~365 days
 ] as const;
+
+export const rewriteMinuteStepCron = (cron: string): string | undefined => {
+  const match = cron.trim().match(/^0 \*\/(120|180|240|300|360) \* \* \* \*$/);
+  if (!match) return undefined;
+  return `0 0 */${parseInt(match[1], 10) / 60} * * *`;
+};
 
 export interface CustomSyncSchedule {
   readonly enabled: boolean;

@@ -20,6 +20,10 @@ import {
   buildSelectionFieldsPayload,
   saveIndividualConfigs,
 } from '@app/utils/collections/apiHandlers';
+import {
+  getPlaceholderHubSubtypes,
+  getSuggestedFilteredHubLabel,
+} from '@app/utils/collections/collectionFormRules';
 import { prepareLinkedConfigForEditing } from '@app/utils/collections/collectionUtils';
 import { discoverPlexHubs } from '@app/utils/collections/discoveryHandlers';
 import {
@@ -36,6 +40,7 @@ import {
   MagnifyingGlassIcon,
   PlusIcon,
 } from '@heroicons/react/24/solid';
+import { placeholdersEnabled } from '@server/constants/placeholders';
 import type {
   OverseerrSettings,
   PlexHubConfig,
@@ -84,6 +89,8 @@ const messages = defineMessages({
     'Failed to load Plex libraries. Please check your Plex connection.',
   noCollectionsFound: 'No Collections found. Click Discover to get started!',
   collectionsSyncStarted: 'Collections sync started successfully!',
+  collectionsSyncQueued:
+    'A collections sync is already running; another will start when it finishes.',
   failedStartSync: 'Failed to start collections sync. Please try again.',
   hubConfigSaved: 'Hub configuration saved successfully!',
   failedSaveHubConfig: 'Failed to save hub configuration.',
@@ -125,26 +132,10 @@ const checkPlaceholderHubWarning = (
 
   const libraryIssues: LibraryIssue[] = [];
 
-  // Map hub identifiers to required filtered hub subtypes
-  // Note: There are only 4 Plex default hubs that can show placeholders:
-  // - movie.recentlyadded, movie.recentlyreleased (Movies)
-  // - tv.recentlyadded, tv.recentlyaired (TV)
-  // There is NO tv.recentlyreleased hub (recently_released for TV is user-created only)
-  const hubSubtypeMapping: Record<string, string[]> = {
-    'movie.recentlyadded': ['recently_added'],
-    'movie.recentlyreleased': ['recently_released'],
-    'tv.recentlyadded': ['recently_added'],
-    'tv.recentlyaired': [
-      'recently_released_episodes',
-      'recently_aired_episodes',
-    ],
-  };
-
   libs.forEach((library) => {
     // 1. Check if library has any collection with placeholders enabled
     const hasPlaceholders = collections.some(
-      (c) =>
-        c.libraryId === library.key && c.createPlaceholdersForMissing === true
+      (c) => c.libraryId === library.key && placeholdersEnabled(c)
     );
 
     if (!hasPlaceholders) return;
@@ -152,7 +143,7 @@ const checkPlaceholderHubWarning = (
     // 2. Find which specific default hubs are enabled for this library
     const enabledHubs = hubs.filter((hub) => {
       if (hub.libraryId !== library.key) return false;
-      if (!hubSubtypeMapping[hub.hubIdentifier]) return false;
+      if (!getPlaceholderHubSubtypes(hub.hubIdentifier)) return false;
 
       const { visibilityConfig } = hub;
       return (
@@ -178,7 +169,7 @@ const checkPlaceholderHubWarning = (
     const problematicHubs: HubIssue[] = [];
 
     enabledHubs.forEach((hub) => {
-      const filteredSubtypes = hubSubtypeMapping[hub.hubIdentifier];
+      const filteredSubtypes = getPlaceholderHubSubtypes(hub.hubIdentifier);
       if (!filteredSubtypes) return;
 
       // Check if a filtered hub with the required subtype exists and get its name
@@ -193,7 +184,9 @@ const checkPlaceholderHubWarning = (
       // For filtered hub type, use the actual filtered hub's name if it exists
       problematicHubs.push({
         hubName: hub.name,
-        filteredHubType: filteredHubName || hub.name,
+        filteredHubType:
+          filteredHubName ||
+          getSuggestedFilteredHubLabel(hub.hubIdentifier, hub.name),
         hasFilteredHub,
       });
     });
@@ -872,7 +865,7 @@ const CollectionSettings = ({
         usersHome: true,
         serverOwnerHome: true,
         libraryRecommended: true,
-      }, // Default to Users and Server Owner Home
+      }, // Default to Users Home, Server Owner Home and Library Recommended
       isActive: true, // Placeholder for TypeScript - backend will compute actual value
       maxItems: 30,
       libraryId: '', // Start with no selection to show "Select Libraries..."
@@ -921,14 +914,18 @@ const CollectionSettings = ({
     setSyncing(true);
     setSyncStarting(true);
     try {
-      await axios.post('/api/v1/collections/sync');
+      const response = await axios.post('/api/v1/collections/sync');
 
       // Immediately refresh sync status to see backend changes
       if (refreshSyncStatus && typeof refreshSyncStatus === 'function') {
         refreshSyncStatus();
       }
 
-      addToast(intl.formatMessage(messages.collectionsSyncStarted), {
+      const message =
+        response.status === 202
+          ? messages.collectionsSyncQueued
+          : messages.collectionsSyncStarted;
+      addToast(intl.formatMessage(message), {
         autoDismiss: true,
         appearance: 'success',
       });
@@ -1230,6 +1227,9 @@ const CollectionSettings = ({
         }),
         ...(preExistingConfig.sortTitleOverride !== undefined && {
           sortTitleOverride: preExistingConfig.sortTitleOverride,
+        }),
+        ...(preExistingConfig.collectionSuffixMode && {
+          collectionSuffixMode: preExistingConfig.collectionSuffixMode,
         }),
         ...(preExistingConfig.customTheme && {
           customTheme: preExistingConfig.customTheme,
@@ -2390,7 +2390,9 @@ const CollectionSettings = ({
         <div className="flex items-center justify-between border-b border-gray-700 bg-stone-800/20 px-4 py-2">
           <div className="flex items-center space-x-2">
             <span className="text-sm text-gray-400">
-              {hideInactiveCollections ? 'Showing Active only' : 'Showing All'}
+              {hideInactiveCollections
+                ? 'Hiding inactive not shown in Plex'
+                : 'Showing All'}
             </span>
           </div>
           <button
@@ -2407,7 +2409,9 @@ const CollectionSettings = ({
                 : 'bg-gray-600 text-gray-300 hover:bg-gray-500'
             }`}
           >
-            {hideInactiveCollections ? 'Show All' : 'Show Active only'}
+            {hideInactiveCollections
+              ? 'Show All'
+              : 'Hide Inactive Not Shown in Plex'}
 
             {/* Helper text for inactive collection added */}
             {showInactiveHelp && hideInactiveCollections && (

@@ -1,5 +1,7 @@
 import Button from '@app/components/Common/Button';
 import Modal from '@app/components/Common/Modal';
+import RotationBadge from '@app/components/Rotation/RotationBadge';
+import useRotationMembership from '@app/hooks/rotation/useRotationMembership';
 import type {
   CollectionFormConfig,
   CollectionSortOrder,
@@ -14,6 +16,7 @@ import {
   FunnelIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
+import type { Membership } from '@server/interfaces/api/rotationInterfaces';
 import axios from 'axios';
 import type React from 'react';
 import { useMemo, useState } from 'react';
@@ -46,9 +49,9 @@ const messages = defineMessages({
   maxItems: 'Max Items',
   randomizeHomeOrder: 'Randomize Home Order',
   sortOrder: 'Sort Order',
-  downloadMode: 'Download Mode',
-  searchMissingMovies: 'Search Missing Movies',
-  searchMissingTV: 'Search Missing TV',
+  downloadMode: 'Download Method',
+  searchMissingMovies: 'Request Missing Movies',
+  searchMissingTV: 'Request Missing TV Shows',
   autoApproveMovies: 'Auto Approve Movies',
   autoApproveTV: 'Auto Approve TV',
   maxSeasonsToRequest: 'Max Seasons to Request',
@@ -59,7 +62,7 @@ const messages = defineMessages({
   minimumImdbRating: 'Minimum IMDb Rating',
   minimumRottenTomatoesRating: 'Minimum RT Rating',
   minimumRottenTomatoesAudienceRating: 'Minimum RT Audience Rating',
-  showUnwatchedOnly: 'Unwatched Only',
+  showUnwatchedOnly: 'Create Smart Collection',
   createPlaceholders: 'Create Placeholders',
   editValues: 'Edit Selected',
   noCollections: 'No collections available',
@@ -74,6 +77,8 @@ const messages = defineMessages({
   latestSeason: 'Latest',
   airingSeason: 'Airing',
   noCollectionsSelected: 'No collections selected',
+  rotationOwnSaveFailed:
+    "Couldn't save this collection's own visibility setting. The rotation keeps using the previous one.",
 });
 
 interface BulkEditModalProps {
@@ -117,6 +122,7 @@ type UnifiedCollection = {
   minimumRottenTomatoesAudienceRating?: number;
   showUnwatchedOnly?: boolean;
   createPlaceholdersForMissing?: boolean;
+  membership?: Membership;
   // Original config for saving
   originalConfig:
     | CollectionFormConfig
@@ -132,7 +138,27 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
   onSave,
 }) => {
   const intl = useIntl();
+
+  const sortOrderLabel = (value?: CollectionSortOrder) => {
+    switch (value) {
+      case undefined:
+      case 'default':
+        return intl.formatMessage(messages.defaultSort);
+      case 'reverse':
+        return intl.formatMessage(messages.reverseSort);
+      case 'random':
+        return intl.formatMessage(messages.randomSort);
+      case 'imdb_rating_desc':
+        return 'IMDb ↓';
+      case 'imdb_rating_asc':
+        return 'IMDb ↑';
+      default:
+        return value;
+    }
+  };
   const { addToast } = useToasts();
+  const { map: rotationMap, revalidate: revalidateRotation } =
+    useRotationMembership();
 
   // Selection state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -179,6 +205,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
 
     // Agregarr Collections
     collections.forEach((config) => {
+      const membership = rotationMap[`collection:${config.id}`];
       unified.push({
         id: `collection-${config.id}`,
         name: config.name,
@@ -186,9 +213,11 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
         collectionType: CollectionType.AGREGARR_CREATED,
         libraryName: config.libraryName,
         libraryId: config.libraryId,
-        visibilityConfig: config.visibilityConfig,
+        visibilityConfig:
+          membership?.own?.visibilityConfig ?? config.visibilityConfig,
         maxItems: config.maxItems,
-        randomizeHomeOrder: config.randomizeHomeOrder,
+        randomizeHomeOrder:
+          membership?.own?.randomizeHomeOrder ?? config.randomizeHomeOrder,
         sortOrder: config.sortOrder,
         downloadMode: config.downloadMode,
         searchMissingMovies: config.searchMissingMovies,
@@ -206,6 +235,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
           config.minimumRottenTomatoesAudienceRating,
         showUnwatchedOnly: config.showUnwatchedOnly,
         createPlaceholdersForMissing: config.createPlaceholdersForMissing,
+        membership,
         originalConfig: config,
       });
     });
@@ -227,6 +257,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
 
     // Pre-existing Collections
     preExisting.forEach((pre) => {
+      const membership = rotationMap[`preExisting:${pre.id}`];
       unified.push({
         id: `preExisting-${pre.id}`,
         name: pre.name,
@@ -234,14 +265,17 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
         collectionType: CollectionType.PRE_EXISTING,
         libraryName: pre.libraryName,
         libraryId: pre.libraryId,
-        visibilityConfig: pre.visibilityConfig,
-        randomizeHomeOrder: pre.randomizeHomeOrder,
+        visibilityConfig:
+          membership?.own?.visibilityConfig ?? pre.visibilityConfig,
+        randomizeHomeOrder:
+          membership?.own?.randomizeHomeOrder ?? pre.randomizeHomeOrder,
+        membership,
         originalConfig: pre,
       });
     });
 
     return unified;
-  }, [collections, hubs, preExisting]);
+  }, [collections, hubs, preExisting, rotationMap]);
 
   // Get unique libraries for filter
   const uniqueLibraries = useMemo(() => {
@@ -284,18 +318,18 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
           break;
         case 'usersHome':
           comparison =
-            (a.visibilityConfig.usersHome ? 1 : 0) -
-            (b.visibilityConfig.usersHome ? 1 : 0);
+            (a.visibilityConfig?.usersHome ? 1 : 0) -
+            (b.visibilityConfig?.usersHome ? 1 : 0);
           break;
         case 'serverOwnerHome':
           comparison =
-            (a.visibilityConfig.serverOwnerHome ? 1 : 0) -
-            (b.visibilityConfig.serverOwnerHome ? 1 : 0);
+            (a.visibilityConfig?.serverOwnerHome ? 1 : 0) -
+            (b.visibilityConfig?.serverOwnerHome ? 1 : 0);
           break;
         case 'libraryRecommended':
           comparison =
-            (a.visibilityConfig.libraryRecommended ? 1 : 0) -
-            (b.visibilityConfig.libraryRecommended ? 1 : 0);
+            (a.visibilityConfig?.libraryRecommended ? 1 : 0) -
+            (b.visibilityConfig?.libraryRecommended ? 1 : 0);
           break;
         case 'maxItems':
           comparison = (a.maxItems || 0) - (b.maxItems || 0);
@@ -490,6 +524,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
     setIsSaving(true);
 
     let successCount = 0;
+    let rotationChanged = false;
 
     // Get selected collections
     const selectedCollections = unifiedCollections.filter((c) =>
@@ -530,7 +565,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
           isFieldApplicable('maxItems', collection.type)
         ) {
           updatedFields.maxItems =
-            editValues.maxItems === '' ? undefined : editValues.maxItems;
+            editValues.maxItems === '' ? null : editValues.maxItems;
         }
 
         if (
@@ -590,7 +625,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
         ) {
           updatedFields.maxSeasonsToRequest =
             editValues.maxSeasonsToRequest === ''
-              ? undefined
+              ? null
               : editValues.maxSeasonsToRequest;
         }
 
@@ -600,7 +635,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
         ) {
           updatedFields.seasonsPerShowLimit =
             editValues.seasonsPerShowLimit === ''
-              ? undefined
+              ? null
               : editValues.seasonsPerShowLimit;
         }
 
@@ -610,7 +645,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
         ) {
           updatedFields.seasonGrabOrder =
             editValues.seasonGrabOrder === ''
-              ? undefined
+              ? null
               : editValues.seasonGrabOrder;
         }
 
@@ -620,7 +655,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
         ) {
           updatedFields.maxPositionToProcess =
             editValues.maxPositionToProcess === ''
-              ? undefined
+              ? null
               : editValues.maxPositionToProcess;
         }
 
@@ -629,7 +664,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
           isFieldApplicable('minimumYear', collection.type)
         ) {
           updatedFields.minimumYear =
-            editValues.minimumYear === '' ? undefined : editValues.minimumYear;
+            editValues.minimumYear === '' ? null : editValues.minimumYear;
         }
 
         if (
@@ -638,7 +673,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
         ) {
           updatedFields.minimumImdbRating =
             editValues.minimumImdbRating === ''
-              ? undefined
+              ? null
               : editValues.minimumImdbRating;
         }
 
@@ -648,7 +683,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
         ) {
           updatedFields.minimumRottenTomatoesRating =
             editValues.minimumRottenTomatoesRating === ''
-              ? undefined
+              ? null
               : editValues.minimumRottenTomatoesRating;
         }
 
@@ -661,7 +696,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
         ) {
           updatedFields.minimumRottenTomatoesAudienceRating =
             editValues.minimumRottenTomatoesAudienceRating === ''
-              ? undefined
+              ? null
               : editValues.minimumRottenTomatoesAudienceRating;
         }
 
@@ -682,6 +717,57 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
 
         // Merge updated fields into the base config
         const updatedConfig = { ...baseConfig, ...updatedFields };
+        const withoutNulls = () =>
+          Object.fromEntries(
+            Object.entries(updatedConfig).map(([k, v]) => [
+              k,
+              v === null ? undefined : v,
+            ])
+          );
+
+        const own = collection.membership?.own;
+        if (
+          collection.membership &&
+          own &&
+          (editValues.visibilityConfig ||
+            (editValues.randomizeHomeOrder !== undefined &&
+              isFieldApplicable('randomizeHomeOrder', collection.type)))
+        ) {
+          try {
+            await axios.patch(
+              `/api/v1/rotation-groups/membership/${collection.type}/${collection.originalConfig.id}`,
+              {
+                ...(editValues.visibilityConfig && {
+                  visibilityConfig: {
+                    ...own.visibilityConfig,
+                    ...(editValues.visibilityConfig.usersHome !== undefined && {
+                      usersHome: editValues.visibilityConfig.usersHome,
+                    }),
+                    ...(editValues.visibilityConfig.serverOwnerHome !==
+                      undefined && {
+                      serverOwnerHome:
+                        editValues.visibilityConfig.serverOwnerHome,
+                    }),
+                    ...(editValues.visibilityConfig.libraryRecommended !==
+                      undefined && {
+                      libraryRecommended:
+                        editValues.visibilityConfig.libraryRecommended,
+                    }),
+                  },
+                }),
+                ...(editValues.randomizeHomeOrder !== undefined && {
+                  randomizeHomeOrder: editValues.randomizeHomeOrder,
+                }),
+              }
+            );
+            rotationChanged = true;
+          } catch {
+            addToast(intl.formatMessage(messages.rotationOwnSaveFailed), {
+              appearance: 'warning',
+              autoDismiss: true,
+            });
+          }
+        }
 
         // Call appropriate API endpoint based on type
         if (collection.type === 'collection') {
@@ -693,7 +779,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
           });
         } else if (collection.type === 'hub') {
           await axios.put(`/api/v1/defaulthubs/${updatedConfig.id}/settings`, {
-            ...updatedConfig,
+            ...withoutNulls(),
             // Strip computed fields
             isActive: undefined,
             collectionType: undefined,
@@ -701,7 +787,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
           });
         } else if (collection.type === 'preExisting') {
           await axios.put(`/api/v1/preexisting/${updatedConfig.id}/settings`, {
-            ...updatedConfig,
+            ...withoutNulls(),
             // Strip computed fields
             isActive: undefined,
             collectionType: undefined,
@@ -725,6 +811,10 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
     }
 
     setIsSaving(false);
+
+    if (rotationChanged) {
+      await revalidateRotation();
+    }
 
     if (successCount > 0) {
       addToast(
@@ -1063,6 +1153,14 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
                         }`}
                       >
                         {collection.name}
+                        {collection.membership && (
+                          <div className="mt-1">
+                            <RotationBadge
+                              membership={collection.membership}
+                              hideState
+                            />
+                          </div>
+                        )}
                       </td>
                       <td
                         className={`sticky left-60 z-10 truncate px-3 py-2 text-sm text-gray-400 shadow-[2px_0_0_0_rgb(75,85,99)] transition-colors ${
@@ -1089,7 +1187,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
                       >
                         <CheckIcon
                           className={`mx-auto h-4 w-4 ${
-                            collection.visibilityConfig.usersHome
+                            collection.visibilityConfig?.usersHome
                               ? 'text-green-500'
                               : 'text-gray-600'
                           }`}
@@ -1104,7 +1202,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
                       >
                         <CheckIcon
                           className={`mx-auto h-4 w-4 ${
-                            collection.visibilityConfig.serverOwnerHome
+                            collection.visibilityConfig?.serverOwnerHome
                               ? 'text-green-500'
                               : 'text-gray-600'
                           }`}
@@ -1122,7 +1220,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
                       >
                         <CheckIcon
                           className={`mx-auto h-4 w-4 ${
-                            collection.visibilityConfig.libraryRecommended
+                            collection.visibilityConfig?.libraryRecommended
                               ? 'text-green-500'
                               : 'text-gray-600'
                           }`}
@@ -1162,7 +1260,7 @@ const BulkEditModal: React.FC<BulkEditModalProps> = ({
                             : 'text-gray-300'
                         }`}
                       >
-                        {collection.sortOrder || 'default'}
+                        {sortOrderLabel(collection.sortOrder)}
                       </td>
                       <td
                         className={`px-3 py-2 text-center text-sm ${

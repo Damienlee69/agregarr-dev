@@ -55,6 +55,19 @@ vi.mock('@server/logger', () => ({
   },
 }));
 
+const tmdbMock = vi.hoisted(() => ({
+  getMovie: vi.fn(),
+  getCollection: vi.fn(),
+}));
+
+vi.mock('@server/api/themoviedb', () => ({
+  default: class {
+    getMovie = tmdbMock.getMovie;
+    getCollection = tmdbMock.getCollection;
+  },
+}));
+
+import { prefetchAllLibraryItems } from '@server/lib/collections/core/CollectionUtilities';
 import { normalizeListUrl, RandomListManager } from './RandomListManager';
 
 const manager = RandomListManager as unknown as {
@@ -234,6 +247,34 @@ describe('random list exclusions', () => {
     }
   });
 
+  it('prefers the user tmdb.txt over the library pool when enabled', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'random-lists-'));
+    const userUrl = 'https://www.themoviedb.org/collection/777001';
+    const libraryUrl = 'https://www.themoviedb.org/collection/424242';
+    fs.writeFileSync(path.join(dir, 'tmdb.txt'), `enabled=true\n${userUrl}\n`);
+    internals.configDir = dir;
+    RandomListManager.clearCache();
+    const tmdb = RandomListManager as unknown as {
+      getTmdbCollectionsFromLibrary(): Promise<string[]>;
+      validateUrlForMediaType(): Promise<boolean>;
+    };
+    vi.spyOn(tmdb, 'getTmdbCollectionsFromLibrary').mockResolvedValue([
+      libraryUrl,
+    ]);
+    vi.spyOn(tmdb, 'validateUrlForMediaType').mockResolvedValue(true);
+    try {
+      for (let i = 0; i < 5; i++) {
+        RandomListManager.clearCache();
+        expect(
+          await RandomListManager.getRandomUrl('tmdb', 50, 'movie', {} as never)
+        ).toBe(userUrl);
+      }
+    } finally {
+      vi.restoreAllMocks();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('still uses the library pool when every discovered and built-in TMDB collection is excluded', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'random-lists-'));
     const discovered = 'https://www.themoviedb.org/collection/1570';
@@ -263,5 +304,63 @@ describe('random list exclusions', () => {
       vi.restoreAllMocks();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('buildTmdbCollectionsFromLibrary media type', () => {
+  const builder = RandomListManager as unknown as {
+    buildTmdbCollectionsFromLibrary(
+      cache: Record<string, unknown[]>,
+      now: number
+    ): Promise<string[]>;
+  };
+
+  it('looks up only movies, never a TV show that has no tvdb guid', async () => {
+    tmdbMock.getMovie.mockReset();
+    tmdbMock.getCollection.mockReset();
+    tmdbMock.getMovie.mockResolvedValue({ belongs_to_collection: null });
+
+    const contents: Record<string, unknown[]> = {
+      '1': [
+        {
+          ratingKey: '11',
+          title: 'Show A',
+          type: 'show',
+          Guid: [{ id: 'imdb://tt0000001' }, { id: 'tmdb://2002' }],
+        },
+        {
+          ratingKey: '12',
+          title: 'Show B',
+          type: 'show',
+          Guid: [{ id: 'tmdb://2003' }, { id: 'tvdb://3003' }],
+        },
+      ],
+      '2': [
+        {
+          ratingKey: '21',
+          title: 'Film',
+          type: 'movie',
+          Guid: [{ id: 'imdb://tt0000002' }, { id: 'tmdb://1001' }],
+        },
+      ],
+    };
+    const plex = {
+      getLibraries: async () => [
+        { key: '1', type: 'show' },
+        { key: '2', type: 'movie' },
+      ],
+      getLibraryContents: async (key: string) => ({ items: contents[key] }),
+    };
+    const cache = await prefetchAllLibraryItems(plex as never);
+
+    await builder.buildTmdbCollectionsFromLibrary(
+      cache as unknown as Record<string, unknown[]>,
+      Date.now()
+    );
+
+    const looked = tmdbMock.getMovie.mock.calls.map(
+      (c: { movieId: number }[]) => c[0].movieId
+    );
+    expect(looked).toEqual([1001]);
   });
 });

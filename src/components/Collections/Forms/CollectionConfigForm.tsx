@@ -1,5 +1,7 @@
 import Alert from '@app/components/Common/Alert';
 import Modal from '@app/components/Common/Modal';
+import RotationMemberNotice from '@app/components/Rotation/RotationMemberNotice';
+import useRotationMembership from '@app/hooks/rotation/useRotationMembership';
 import globalMessages from '@app/i18n/globalMessages';
 import type {
   CollectionConfigFormProps,
@@ -10,12 +12,15 @@ import type {
   MultiSourceCombineMode,
   MultiSourceType,
   PlexHubConfig,
+  PreExistingCollectionConfig,
   SonarrMonitorType,
 } from '@app/types/collections';
 import { SMART_COLLECTION_SORT_OPTIONS } from '@app/types/collections';
 import { Transition } from '@headlessui/react';
 import { ArrowTopRightOnSquareIcon } from '@heroicons/react/20/solid';
 import { ChevronDownIcon, ChevronUpIcon } from '@heroicons/react/24/solid';
+import type { Membership } from '@server/interfaces/api/rotationInterfaces';
+import axios from 'axios';
 import {
   Field,
   Formik,
@@ -24,7 +29,7 @@ import {
   type FormikTouched,
 } from 'formik';
 import type React from 'react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { defineMessages, FormattedMessage, useIntl } from 'react-intl';
 import { useToasts } from 'react-toast-notifications';
 import useSWR from 'swr';
@@ -58,16 +63,35 @@ import WallpaperUploadSection from '@app/components/Collections/FormSections/Wal
 import PreviewCollectionModal from '@app/components/Collections/PreviewCollectionModal';
 import { COLLECTION_PRESETS } from '@app/utils/collectionPresets';
 import {
+  libraryIdsForPresetMediaType,
+  supportsTargetUser,
+  withDefaultInactiveVisibility,
+} from '@app/utils/collections/collectionFormRules';
+import {
   getLibraryEssentialsLabel,
   isEpisodeHub,
   isLibraryEssentialsPattern,
 } from '@app/utils/collections/collectionUtils';
+import {
+  placeholderInitialValues,
+  placeholderSaveValues,
+  placeholderWindowSchemas,
+} from '@app/utils/collections/placeholderForm';
 import type { SortTitleArticleMode } from '@app/utils/collections/sortTitle';
 import {
   agregarrOwnsSortTitle,
   buildPromotedSortTitle,
   normalizeArticleForDisplay,
+  pendingCollectionName,
 } from '@app/utils/collections/sortTitle';
+import {
+  DATE_RANGE_ERROR,
+  getTimeRestrictionErrors,
+  NO_DAY_ERROR,
+  withoutBlankDateRanges,
+} from '@app/utils/collections/timeRestrictionValidation';
+import { placeholdersEnabled } from '@server/constants/placeholders';
+import { resolveSelectionMode } from '@server/utils/essentialsSelection';
 
 const SourceRankResetGuard = () => {
   const { values, setFieldValue } = useFormikContext<CollectionFormConfig>();
@@ -79,6 +103,12 @@ const SourceRankResetGuard = () => {
     }
   }, [isTraktAnticipated, values.sortOrder, setFieldValue]);
   return null;
+};
+
+const ROTATION_DEFAULT_INACTIVE_VISIBILITY = {
+  usersHome: false,
+  serverOwnerHome: false,
+  libraryRecommended: true,
 };
 
 const messages = defineMessages({
@@ -109,6 +139,12 @@ const messages = defineMessages({
     'Controls where this collection sorts in Plex. A padded prefix like !020_ places it at that position, and because Agregarr reads the number it keeps the collection in step - promote, demote and drag all still work. Anything Agregarr cannot read as a position is written through verbatim. Clear the field to return to its automatic position.',
   sortTitleGroupHelp:
     "This creates many collections at once, so whatever you type here becomes the shared base for all of them, with each one's own name added after it - a separator, if used, gets this value exactly as typed. The same rules apply as a single collection's Sort Title. Clear the field to drop the shared base, so each collection sorts under its own name again.",
+  collectionSuffix: 'Collection Suffix',
+  collectionSuffixLeave: 'Leave As Is',
+  collectionSuffixStrip: 'Remove " Collection"',
+  collectionSuffixAdd: 'Add " Collection"',
+  collectionSuffixHelp:
+    'Choose to add, remove or leave the " Collection" suffix on the collection. Default: Leave as is.',
   sortTitleEditedInPlex:
     'Edited in Plex as "{value}". Changes here will replace it on sync.',
   overlayConfigWarningTitle: 'No Overlay Templates Configured',
@@ -141,7 +177,7 @@ const messages = defineMessages({
   overseerrUserCollectionsDescription:
     "Creates a collection for each Seerr user based off their Seerr requests, and uses labels and restrictions to ensure only the requesting user can see their requests. Because server owners can't have restrictions, all collections will be visible to them.",
   autoFranchiseDescription:
-    'Automatically discovers and creates a collection for each movie franchise in your library (e.g., Die Hard 1, 2, 3 → "Die Hard Collection"). Only franchises with 2+ movies in your library will be created.',
+    'Automatically discovers and creates a collection for each movie franchise in your library (e.g., Die Hard 1, 2, 3 → "Die Hard Collection"). Only franchises that meet the minimum items setting will be created.',
   franchiseTemplateNote:
     "<strong>Note:</strong> Your title template must include <code>'{franchiseName}'</code> (e.g., \"<code>'{franchiseName}'</code>\" or \"Movies from the <code>'{franchiseName}'</code>\").",
   actorDirectorDescription:
@@ -174,7 +210,7 @@ const messages = defineMessages({
   validationCustomDaysMax: 'Number of days cannot exceed 365',
   validationComingSoonDaysMin: 'Days ahead must be at least 1',
   validationComingSoonDaysMax: 'Days ahead cannot exceed 730',
-  validationComingSoonReleasedDaysMin: 'Days after release must be at least 1',
+  validationComingSoonReleasedDaysMin: 'Days after release cannot be negative',
   validationComingSoonReleasedDaysMax: 'Days after release cannot exceed 30',
   validationTraktUrlRequired: 'Trakt list URL is required',
   validationTmdbUrlRequired:
@@ -206,7 +242,7 @@ const messages = defineMessages({
   validationLetterboxdWatchlistUrlInvalid:
     'Please enter a valid Letterboxd watchlist URL (e.g., https://letterboxd.com/username/watchlist/)',
   validationAnilistUrlInvalid:
-    'Please enter a valid AniList URL (e.g., user lists, search pages, or anime pages)',
+    'Please enter a valid AniList URL (a user animelist or a search page)',
   validationSourceIdRequired: 'Source ID is required',
   validationSourceTypeRequired: 'Source type is required',
   validationSourcePriorityRequired: 'Source priority is required',
@@ -302,6 +338,8 @@ const messages = defineMessages({
   filteredPlexHubDescription:
     'Create Filtered Plex Hub collection type to replace default Plex hubs (Recently Added, Recently Released, Recently Released Episodes) with filtered versions that automatically exclude placeholder items. You can also Enable Collection Exclusion on other collections to exclude placeholders from them.',
   randomizeHomeOrder: 'Randomize Home Order',
+  rotationOwnSaveFailed:
+    "Couldn't save this collection's own visibility setting. The rotation keeps using the previous one.",
   shuffleHubCollectionHelp:
     "When enabled, this {itemType}'s position will be randomly shuffled with other collections that have this option enabled during each sync. Custom scheduling for shuffling can be set on the Jobs page.",
   targetUser: 'Target User',
@@ -457,6 +495,44 @@ const CollectionFormConfigForm = ({
 
   // Get current user data which includes Plex Pass status
   const { data: currentUser } = useSWR('/api/v1/auth/me');
+  const {
+    map: rotationMap,
+    revalidate: revalidateRotation,
+    isLoading: rotationLoading,
+  } = useRotationMembership();
+  const [rotationKind] = useState<'collection' | 'preExisting' | null>(() => {
+    if (
+      config?.collectionType === 'default_plex_hub' ||
+      (config as CollectionFormConfig | undefined)?.configType === 'hub'
+    ) {
+      return null;
+    }
+    return config?.collectionType === 'pre_existing' ||
+      (config as CollectionFormConfig | undefined)?.configType === 'preExisting'
+      ? 'preExisting'
+      : 'collection';
+  });
+  // Frozen once the request settles so the overlay, notice and PATCH agree.
+  const frozenMembership = useRef<{ value: Membership | undefined } | null>(
+    null
+  );
+  if (!rotationLoading && !frozenMembership.current) {
+    frozenMembership.current = {
+      value:
+        rotationKind && config?.id
+          ? rotationMap[`${rotationKind}:${config.id}`]
+          : undefined,
+    };
+  }
+  const membership = frozenMembership.current?.value;
+  const rotationInitial = membership?.own
+    ? {
+        inactiveVisibilityConfig:
+          membership.own.inactiveVisibilityConfig ??
+          ROTATION_DEFAULT_INACTIVE_VISIBILITY,
+        randomizeHomeOrder: membership.own.randomizeHomeOrder ?? false,
+      }
+    : null;
   // Mirrors what the sync will write - see normalizeSortTitleArticle.
   const { data: plexSortSettings } = useSWR<{
     sortTitleArticleHandling?: SortTitleArticleMode;
@@ -702,8 +778,7 @@ const CollectionFormConfigForm = ({
         !!type &&
         type !== 'multi-source' &&
         type !== 'radarrtag' &&
-        type !== 'sonarrtag' &&
-        type !== 'filtered_hub', // Only required if not a hub, pre-existing, multi-source, tag-based, or recently_added
+        type !== 'sonarrtag', // Only required if not a hub, pre-existing, multi-source, or tag-based
       then: (schema) =>
         schema.required(
           intl.formatMessage(messages.validationCollectionSubtypeRequired)
@@ -930,28 +1005,15 @@ const CollectionFormConfigForm = ({
       otherwise: (schema) => schema,
     }),
 
-    comingSoonDays: Yup.number().when('type', {
-      is: 'comingsoon',
-      then: (schema) =>
-        schema
-          .min(1, intl.formatMessage(messages.validationComingSoonDaysMin))
-          .max(730, intl.formatMessage(messages.validationComingSoonDaysMax)),
-      otherwise: (schema) => schema,
-    }),
-
-    comingSoonReleasedDays: Yup.number().when('type', {
-      is: 'comingsoon',
-      then: (schema) =>
-        schema
-          .min(
-            1,
-            intl.formatMessage(messages.validationComingSoonReleasedDaysMin)
-          )
-          .max(
-            30,
-            intl.formatMessage(messages.validationComingSoonReleasedDaysMax)
-          ),
-      otherwise: (schema) => schema,
+    ...placeholderWindowSchemas({
+      daysAheadMin: intl.formatMessage(messages.validationComingSoonDaysMin),
+      daysAheadMax: intl.formatMessage(messages.validationComingSoonDaysMax),
+      releasedDaysMin: intl.formatMessage(
+        messages.validationComingSoonReleasedDaysMin
+      ),
+      releasedDaysMax: intl.formatMessage(
+        messages.validationComingSoonReleasedDaysMax
+      ),
     }),
 
     traktCustomListUrl: Yup.string().when(['type', 'subtype'], {
@@ -1033,7 +1095,7 @@ const CollectionFormConfigForm = ({
         schema
           .required(intl.formatMessage(messages.validationAnilistUrlRequired))
           .matches(
-            /anilist\.co\/(?:user\/[^/]+\/(?:animelist|list)\/[^/?]+|(?:animelist|list)\/[^/?]+|search\/anime(?:\/[^/?]+)?|anime\/?\d+)/,
+            /anilist\.co\/(?:user\/[^/]+\/(?:animelist|list)\/[^/?]+|search\/anime(?:\/[^/?]+)?)\/?(?:[?#].*)?$/,
             intl.formatMessage(messages.validationAnilistUrlInvalid)
           ),
       otherwise: (schema) => schema,
@@ -1081,15 +1143,26 @@ const CollectionFormConfigForm = ({
     }),
 
     // Time restriction validation
-    timeRestriction: Yup.object().shape({
-      alwaysActive: Yup.boolean(),
-      removeFromPlexWhenInactive: Yup.boolean(),
-      inactiveVisibilityConfig: Yup.object().shape({
-        usersHome: Yup.boolean(),
-        serverOwnerHome: Yup.boolean(),
-        libraryRecommended: Yup.boolean(),
-      }),
-    }),
+    timeRestriction: Yup.object()
+      .shape({
+        alwaysActive: Yup.boolean(),
+        removeFromPlexWhenInactive: Yup.boolean(),
+        inactiveVisibilityConfig: Yup.object().shape({
+          usersHome: Yup.boolean(),
+          serverOwnerHome: Yup.boolean(),
+          libraryRecommended: Yup.boolean(),
+        }),
+      })
+      .test(
+        'time-restriction-date-ranges',
+        DATE_RANGE_ERROR,
+        (value) => !getTimeRestrictionErrors(value).dateRanges
+      )
+      .test(
+        'time-restriction-days',
+        NO_DAY_ERROR,
+        (value) => !getTimeRestrictionErrors(value).weeklySchedule
+      ),
 
     // Custom sync schedule validation
     customSyncSchedule: Yup.object().shape({
@@ -1185,7 +1258,7 @@ const CollectionFormConfigForm = ({
   });
 
   // Safety check for undefined config
-  if (!config) {
+  if (!config || rotationLoading) {
     return null;
   }
 
@@ -1986,9 +2059,7 @@ const CollectionFormConfigForm = ({
           minimumPlays: (config as CollectionFormConfig).minimumPlays || 3,
           customDays: (config as CollectionFormConfig).customDays || 30,
           // Placeholder settings - map old Coming Soon fields for backward compatibility
-          createPlaceholdersForMissing:
-            (config as CollectionFormConfig).createPlaceholdersForMissing ??
-            (config as CollectionFormConfig).type === 'comingsoon', // Force true for Coming Soon
+          ...placeholderInitialValues(config as CollectionFormConfig),
           personMinimumItems:
             (config as CollectionFormConfig).personMinimumItems ??
             ((config as CollectionFormConfig).type === 'plex' &&
@@ -2018,14 +2089,6 @@ const CollectionFormConfigForm = ({
           placeholderSkipEstimatedDates:
             (config as CollectionFormConfig).placeholderSkipEstimatedDates ??
             false,
-          placeholderReleasedDays:
-            (config as CollectionFormConfig).placeholderReleasedDays ||
-            (config as CollectionFormConfig).comingSoonReleasedDays ||
-            14,
-          placeholderDaysAhead:
-            (config as CollectionFormConfig).placeholderDaysAhead ||
-            (config as CollectionFormConfig).comingSoonDays ||
-            90,
           includeAllReleasedItems:
             (config as CollectionFormConfig).includeAllReleasedItems ?? true, // Default true for new configs
           applyOverlaysDuringSync:
@@ -2180,6 +2243,9 @@ const CollectionFormConfigForm = ({
             (config as CollectionFormConfig).targetUserLabel || '',
           randomizeHomeOrder:
             (config as CollectionFormConfig).randomizeHomeOrder ?? false,
+          collectionSuffixMode:
+            (config as PreExistingCollectionConfig).collectionSuffixMode ??
+            'leave',
           customPoster: (config as CollectionFormConfig).customPoster || '',
           customWallpaper:
             (config as CollectionFormConfig).customWallpaper || '',
@@ -2237,15 +2303,9 @@ const CollectionFormConfigForm = ({
           smartCollectionSort:
             (config as CollectionFormConfig).smartCollectionSort ??
             SMART_COLLECTION_SORT_OPTIONS[5], // Default to release date (newest first)
-          timeRestriction: config.timeRestriction || {
-            alwaysActive: true,
-            removeFromPlexWhenInactive: false,
-            inactiveVisibilityConfig: {
-              usersHome: false,
-              serverOwnerHome: false,
-              libraryRecommended: true,
-            },
-          },
+          timeRestriction: withDefaultInactiveVisibility(
+            config.timeRestriction
+          ),
           // Multi-source configuration - initialize properly based on existing config
           isMultiSource:
             (config as CollectionFormConfig).isMultiSource ?? false,
@@ -2300,16 +2360,35 @@ const CollectionFormConfigForm = ({
             startDate: '01-01',
             startTime: '09:00',
           },
-          selectionMode:
-            (config as CollectionFormConfig).selectionMode ?? 'exclude',
+          selectionMode: resolveSelectionMode(
+            (config as CollectionFormConfig).selectionMode,
+            (config as CollectionFormConfig).includeValues
+          ),
           excludeValues: (config as CollectionFormConfig).excludeValues ?? [],
           includeValues: (config as CollectionFormConfig).includeValues ?? [],
+          ...(membership?.own
+            ? {
+                visibilityConfig: { ...membership.own.visibilityConfig },
+                randomizeHomeOrder:
+                  rotationInitial?.randomizeHomeOrder ?? false,
+                timeRestriction: {
+                  alwaysActive: true,
+                  removeFromPlexWhenInactive: false,
+                  ...config.timeRestriction,
+                  inactiveVisibilityConfig: {
+                    ...(rotationInitial?.inactiveVisibilityConfig ??
+                      ROTATION_DEFAULT_INACTIVE_VISIBILITY),
+                  },
+                },
+              }
+            : {}),
         }}
         validationSchema={CollectionFormConfigSchema}
         enableReinitialize={false}
         validateOnChange={true}
         validateOnBlur={true}
         onSubmit={async (values, { setFieldError }) => {
+          const ownStash = membership?.own;
           // Final validation before submission
           // Only validate template for regular collections, not hubs or pre-existing
           if (
@@ -2444,6 +2523,8 @@ const CollectionFormConfigForm = ({
           );
           const isStandaloneSeparator =
             values.type === 'plex' && values.subtype === 'separator';
+          const targetUserApplies =
+            isCollection && supportsTargetUser(values.type, values.subtype);
           const defaultSeparatorTitle =
             values.subtype === 'actors'
               ? 'Actor Collections'
@@ -2538,6 +2619,7 @@ const CollectionFormConfigForm = ({
 
           const configToSave: CollectionFormConfig = {
             ...values,
+            timeRestriction: withoutBlankDateRanges(values.timeRestriction),
             // For multi-source collections, ensure type is set correctly
             type: values.isMultiSource ? 'multi-source' : values.type,
             subtype: finalSubtype,
@@ -2577,25 +2659,11 @@ const CollectionFormConfigForm = ({
               ? parseInt(values.customDays.toString(), 10)
               : undefined,
             // Placeholder settings (unified for all collection types including Coming Soon)
-            createPlaceholdersForMissing: isEssentials
-              ? false
-              : values.type === 'comingsoon'
-              ? true
-              : values.createPlaceholdersForMissing ?? false,
-            placeholderSkipEstimatedDates: values.createPlaceholdersForMissing
+            ...placeholderSaveValues(values, isEssentials),
+            placeholderSkipEstimatedDates: placeholdersEnabled(values)
               ? values.placeholderSkipEstimatedDates
               : undefined,
-            placeholderReleasedDays: values.createPlaceholdersForMissing
-              ? values.placeholderReleasedDays
-                ? parseInt(values.placeholderReleasedDays.toString(), 10)
-                : 14
-              : undefined,
-            placeholderDaysAhead: values.createPlaceholdersForMissing
-              ? values.placeholderDaysAhead
-                ? parseInt(values.placeholderDaysAhead.toString(), 10)
-                : 90
-              : undefined,
-            includeAllReleasedItems: values.createPlaceholdersForMissing
+            includeAllReleasedItems: placeholdersEnabled(values)
               ? values.includeAllReleasedItems ?? true
               : undefined,
             applyOverlaysDuringSync:
@@ -2785,7 +2853,7 @@ const CollectionFormConfigForm = ({
                 ? values.comingSoonIncludeMidSeason
                 : undefined,
             selectionMode: isEssentials
-              ? values.selectionMode || 'exclude'
+              ? resolveSelectionMode(values.selectionMode, values.includeValues)
               : undefined,
             excludeValues: isEssentials
               ? values.excludeValues || []
@@ -2801,6 +2869,9 @@ const CollectionFormConfigForm = ({
             filterUnwatched: values.filterUnwatched,
             smartCollectionSort: values.smartCollectionSort,
             randomizeHomeOrder: values.randomizeHomeOrder,
+            collectionSuffixMode: isPreExisting
+              ? values.collectionSuffixMode
+              : undefined,
             // Wallpaper, summary, and theme settings
             customWallpaper: values.customWallpaper,
             customSummary: values.customSummary,
@@ -2833,11 +2904,46 @@ const CollectionFormConfigForm = ({
               ? undefined
               : values.excludeLabels,
             // Target user restriction
-            targetUserId: optionalString(values.targetUserId),
-            targetUserLabel: optionalString(values.targetUserLabel),
+            targetUserId: targetUserApplies
+              ? optionalString(values.targetUserId)
+              : undefined,
+            targetUserLabel: targetUserApplies
+              ? optionalString(values.targetUserLabel)
+              : undefined,
             // Remove UI-only fields from the final config
             enableGrabMissingItems: undefined,
           };
+
+          if (membership && ownStash && rotationKind) {
+            try {
+              await axios.patch(
+                `/api/v1/rotation-groups/membership/${rotationKind}/${config.id}`,
+                {
+                  visibilityConfig: values.visibilityConfig,
+                  ...(rotationInitial &&
+                  JSON.stringify(
+                    values.timeRestriction?.inactiveVisibilityConfig
+                  ) !== JSON.stringify(rotationInitial.inactiveVisibilityConfig)
+                    ? {
+                        inactiveVisibilityConfig:
+                          values.timeRestriction?.inactiveVisibilityConfig,
+                      }
+                    : {}),
+                  ...(rotationInitial &&
+                  Boolean(values.randomizeHomeOrder) !==
+                    rotationInitial.randomizeHomeOrder
+                    ? { randomizeHomeOrder: Boolean(values.randomizeHomeOrder) }
+                    : {}),
+                }
+              );
+              await revalidateRotation();
+            } catch {
+              addToast(intl.formatMessage(messages.rotationOwnSaveFailed), {
+                appearance: 'warning',
+                autoDismiss: true,
+              });
+            }
+          }
 
           onSave(configToSave);
         }}
@@ -2992,7 +3098,17 @@ const CollectionFormConfigForm = ({
                       {(isHub || isPreExisting) && (
                         <div className="mb-6">
                           <h2 className="text-lg font-medium text-white">
-                            {values.name || 'Collection Settings'}
+                            {(isPreExisting
+                              ? pendingCollectionName(
+                                  values.name ?? '',
+                                  values.collectionSuffixMode,
+                                  (config as PreExistingCollectionConfig)
+                                    .collectionSuffixRenameFailed &&
+                                    values.collectionSuffixMode ===
+                                      (config as PreExistingCollectionConfig)
+                                        .collectionSuffixMode
+                                )
+                              : values.name) || 'Collection Settings'}
                           </h2>
                         </div>
                       )}
@@ -3027,6 +3143,14 @@ const CollectionFormConfigForm = ({
                               setFieldValue(
                                 'createPlaceholdersForMissing',
                                 preset.config.type === 'comingsoon'
+                              );
+                              setFieldValue(
+                                'libraryIds',
+                                libraryIdsForPresetMediaType(
+                                  values.libraryIds || [],
+                                  libraries || [],
+                                  preset.mediaType
+                                )
                               );
                             }}
                           >
@@ -3354,8 +3478,6 @@ const CollectionFormConfigForm = ({
                                 ? hasSelectedRadarrTag
                                 : values.type === 'sonarrtag'
                                 ? hasSelectedSonarrTag
-                                : values.type === 'filtered_hub'
-                                ? true // recently_added doesn't require a subtype
                                 : values.subtype) && // Radarr/Sonarr tag collections require a tag instead of subtype
                               // For Trakt time-period subtypes, also require timePeriod to be selected
                               (values.type !== 'trakt' ||
@@ -3456,8 +3578,6 @@ const CollectionFormConfigForm = ({
                           ? hasSelectedRadarrTag
                           : values.type === 'sonarrtag'
                           ? hasSelectedSonarrTag
-                          : values.type === 'filtered_hub'
-                          ? true // recently_added doesn't require a subtype
                           : values.subtype) &&
                         (values.libraryIds?.length > 0 || values.libraryId) &&
                         (values.type !== 'tautulli' || values.customDays) &&
@@ -3512,6 +3632,7 @@ const CollectionFormConfigForm = ({
                                   )}
                                   currentUser={currentUser}
                                   libraries={libraries}
+                                  isEditing={Boolean(config.name)}
                                 />
                               </div>
                             </div>
@@ -3873,6 +3994,11 @@ const CollectionFormConfigForm = ({
                                 {intl.formatMessage(messages.visibility)}
                               </div>
                               <div className="form-input-area">
+                                {membership && (
+                                  <RotationMemberNotice
+                                    membership={membership}
+                                  />
+                                )}
                                 <VisibilitySection
                                   values={typedValues as CollectionFormConfig}
                                   setFieldValue={setFieldValue}
@@ -3905,74 +4031,81 @@ const CollectionFormConfigForm = ({
                             </div>
 
                             {/* Target User */}
-                            <div className="form-row">
-                              <label
-                                htmlFor="targetUserId"
-                                className="text-label"
-                              >
-                                {intl.formatMessage(messages.targetUser)}
-                              </label>
-                              <div className="form-input-area">
-                                <div className="form-input-field">
-                                  <Field
-                                    as="select"
-                                    id="targetUserId"
-                                    name="targetUserId"
-                                    value={values.targetUserId || ''}
-                                    onChange={(
-                                      e: React.ChangeEvent<HTMLSelectElement>
-                                    ) => {
-                                      const selectedId = e.target.value;
-                                      if (selectedId) {
-                                        const user = plexUsers?.find(
-                                          (u) => u.id === selectedId
-                                        );
-                                        setFieldValue(
-                                          'targetUserId',
-                                          selectedId
-                                        );
-                                        setFieldValue(
-                                          'targetUserLabel',
-                                          user ? user.title : ''
-                                        );
-                                      } else {
-                                        setFieldValue(
-                                          'targetUserId',
-                                          undefined
-                                        );
-                                        setFieldValue(
-                                          'targetUserLabel',
-                                          undefined
-                                        );
-                                      }
-                                    }}
-                                  >
-                                    <option value="">
-                                      {intl.formatMessage(
-                                        messages.targetUserNone
-                                      )}
-                                    </option>
-                                    {plexUsers?.map((user) => (
-                                      <option key={user.id} value={user.id}>
-                                        {user.title}
+                            {supportsTargetUser(
+                              values.type,
+                              values.subtype
+                            ) && (
+                              <div className="form-row">
+                                <label
+                                  htmlFor="targetUserId"
+                                  className="text-label"
+                                >
+                                  {intl.formatMessage(messages.targetUser)}
+                                </label>
+                                <div className="form-input-area">
+                                  <div className="form-input-field">
+                                    <Field
+                                      as="select"
+                                      id="targetUserId"
+                                      name="targetUserId"
+                                      value={values.targetUserId || ''}
+                                      onChange={(
+                                        e: React.ChangeEvent<HTMLSelectElement>
+                                      ) => {
+                                        const selectedId = e.target.value;
+                                        if (selectedId) {
+                                          const user = plexUsers?.find(
+                                            (u) => u.id === selectedId
+                                          );
+                                          setFieldValue(
+                                            'targetUserId',
+                                            selectedId
+                                          );
+                                          setFieldValue(
+                                            'targetUserLabel',
+                                            user ? user.title : ''
+                                          );
+                                        } else {
+                                          setFieldValue(
+                                            'targetUserId',
+                                            undefined
+                                          );
+                                          setFieldValue(
+                                            'targetUserLabel',
+                                            undefined
+                                          );
+                                        }
+                                      }}
+                                    >
+                                      <option value="">
+                                        {intl.formatMessage(
+                                          messages.targetUserNone
+                                        )}
                                       </option>
-                                    ))}
-                                  </Field>
+                                      {plexUsers?.map((user) => (
+                                        <option key={user.id} value={user.id}>
+                                          {user.title}
+                                        </option>
+                                      ))}
+                                    </Field>
+                                  </div>
+                                  <p className="mt-1 text-sm text-gray-400">
+                                    {intl.formatMessage(
+                                      messages.targetUserHint
+                                    )}
+                                  </p>
+                                  {values.targetUserId &&
+                                    values.visibilityConfig?.usersHome && (
+                                      <div className="mt-2 rounded border border-orange-500/20 bg-orange-500/10 p-2 text-xs text-orange-300">
+                                        ⚠️{' '}
+                                        {intl.formatMessage(
+                                          messages.targetUserHomeConflict
+                                        )}
+                                      </div>
+                                    )}
                                 </div>
-                                <p className="mt-1 text-sm text-gray-400">
-                                  {intl.formatMessage(messages.targetUserHint)}
-                                </p>
-                                {values.targetUserId &&
-                                  values.visibilityConfig?.usersHome && (
-                                    <div className="mt-2 rounded border border-orange-500/20 bg-orange-500/10 p-2 text-xs text-orange-300">
-                                      ⚠️{' '}
-                                      {intl.formatMessage(
-                                        messages.targetUserHomeConflict
-                                      )}
-                                    </div>
-                                  )}
                               </div>
-                            </div>
+                            )}
 
                             {/* Randomize Home Order */}
                             <div className="form-input-area">
@@ -4635,7 +4768,7 @@ const CollectionFormConfigForm = ({
                                     })()}
 
                                     {/* YouTube cookies status */}
-                                    {typedValues.createPlaceholdersForMissing &&
+                                    {placeholdersEnabled(typedValues) &&
                                       !settingsData?.skipYoutubeTrailerDownloads &&
                                       youtubeCookiesStatus &&
                                       !youtubeCookiesStatus.valid && (
@@ -4693,7 +4826,7 @@ const CollectionFormConfigForm = ({
                                       )}
 
                                     {/* YouTube cookies success message */}
-                                    {typedValues.createPlaceholdersForMissing &&
+                                    {placeholdersEnabled(typedValues) &&
                                       !settingsData?.skipYoutubeTrailerDownloads &&
                                       youtubeCookiesStatus &&
                                       youtubeCookiesStatus.valid && (
@@ -4738,7 +4871,7 @@ const CollectionFormConfigForm = ({
                                       )}
 
                                     {/* Info alert about Filtered Plex Hubs */}
-                                    {typedValues.createPlaceholdersForMissing && (
+                                    {placeholdersEnabled(typedValues) && (
                                       <div className="mt-3">
                                         <Alert type="info">
                                           <p className="font-medium">
@@ -4756,7 +4889,7 @@ const CollectionFormConfigForm = ({
                                     )}
 
                                     {/* Placeholder options - show when enabled */}
-                                    {typedValues.createPlaceholdersForMissing && (
+                                    {placeholdersEnabled(typedValues) && (
                                       <div className="mt-4 space-y-4 rounded-lg bg-stone-800 p-4">
                                         {/* Days Ahead */}
                                         <div>
@@ -4865,7 +4998,7 @@ const CollectionFormConfigForm = ({
                                                 id="placeholderReleasedDays"
                                                 name="placeholderReleasedDays"
                                                 min="0"
-                                                placeholder="7"
+                                                placeholder="14"
                                                 disabled={
                                                   typedValues.includeAllReleasedItems !==
                                                   false
@@ -4896,7 +5029,7 @@ const CollectionFormConfigForm = ({
                               )}
 
                             {/* Placeholder Filters - collapsible */}
-                            {typedValues.createPlaceholdersForMissing && (
+                            {placeholdersEnabled(typedValues) && (
                               <div className="mt-4 border-t border-stone-600 pt-4">
                                 <button
                                   type="button"
@@ -5212,7 +5345,7 @@ const CollectionFormConfigForm = ({
                             )}
 
                             {/* Warning when placeholders + overlays enabled but no overlay configs exist */}
-                            {typedValues.createPlaceholdersForMissing &&
+                            {placeholdersEnabled(typedValues) &&
                               (typedValues.applyOverlaysDuringSync ||
                                 typedValues.type === 'comingsoon') &&
                               (() => {
@@ -5369,6 +5502,11 @@ const CollectionFormConfigForm = ({
                                 {intl.formatMessage(messages.visibility)}
                               </div>
                               <div className="form-input-area">
+                                {membership && (
+                                  <RotationMemberNotice
+                                    membership={membership}
+                                  />
+                                )}
                                 <VisibilitySection
                                   values={typedValues as CollectionFormConfig}
                                   setFieldValue={setFieldValue}
@@ -5407,6 +5545,9 @@ const CollectionFormConfigForm = ({
                               {intl.formatMessage(messages.visibility)}
                             </div>
                             <div className="form-input-area">
+                              {membership && (
+                                <RotationMemberNotice membership={membership} />
+                              )}
                               <VisibilitySection
                                 values={typedValues as CollectionFormConfig}
                                 setFieldValue={setFieldValue}
@@ -5415,70 +5556,6 @@ const CollectionFormConfigForm = ({
                                 restrictToLibraryOnly={false}
                                 restrictToServerOwnerOnly={false}
                               />
-                            </div>
-                          </div>
-
-                          {/* Target User */}
-                          <div className="form-row">
-                            <label
-                              htmlFor="targetUserId"
-                              className="text-label"
-                            >
-                              {intl.formatMessage(messages.targetUser)}
-                            </label>
-                            <div className="form-input-area">
-                              <div className="form-input-field">
-                                <Field
-                                  as="select"
-                                  id="targetUserId"
-                                  name="targetUserId"
-                                  value={values.targetUserId || ''}
-                                  onChange={(
-                                    e: React.ChangeEvent<HTMLSelectElement>
-                                  ) => {
-                                    const selectedId = e.target.value;
-                                    if (selectedId) {
-                                      const user = plexUsers?.find(
-                                        (u) => u.id === selectedId
-                                      );
-                                      setFieldValue('targetUserId', selectedId);
-                                      setFieldValue(
-                                        'targetUserLabel',
-                                        user ? user.title : ''
-                                      );
-                                    } else {
-                                      setFieldValue('targetUserId', undefined);
-                                      setFieldValue(
-                                        'targetUserLabel',
-                                        undefined
-                                      );
-                                    }
-                                  }}
-                                >
-                                  <option value="">
-                                    {intl.formatMessage(
-                                      messages.targetUserNone
-                                    )}
-                                  </option>
-                                  {plexUsers?.map((user) => (
-                                    <option key={user.id} value={user.id}>
-                                      {user.title}
-                                    </option>
-                                  ))}
-                                </Field>
-                              </div>
-                              <p className="mt-1 text-sm text-gray-400">
-                                {intl.formatMessage(messages.targetUserHint)}
-                              </p>
-                              {values.targetUserId &&
-                                values.visibilityConfig?.usersHome && (
-                                  <div className="mt-2 rounded border border-orange-500/20 bg-orange-500/10 p-2 text-xs text-orange-300">
-                                    ⚠️{' '}
-                                    {intl.formatMessage(
-                                      messages.targetUserHomeConflict
-                                    )}
-                                  </div>
-                                )}
                             </div>
                           </div>
 
@@ -5746,6 +5823,47 @@ const CollectionFormConfigForm = ({
                                       </div>
                                     </div>
                                   )}
+                                {isPreExisting && (
+                                  <div className="form-row">
+                                    <label
+                                      htmlFor="collectionSuffixMode"
+                                      className="text-label"
+                                    >
+                                      {intl.formatMessage(
+                                        messages.collectionSuffix
+                                      )}
+                                    </label>
+                                    <div className="form-input-area">
+                                      <Field
+                                        as="select"
+                                        id="collectionSuffixMode"
+                                        name="collectionSuffixMode"
+                                        className="block w-full rounded-md border border-stone-600 bg-stone-800 px-3 py-2 text-sm text-white focus:border-orange-500 focus:outline-none"
+                                      >
+                                        <option value="leave">
+                                          {intl.formatMessage(
+                                            messages.collectionSuffixLeave
+                                          )}
+                                        </option>
+                                        <option value="strip">
+                                          {intl.formatMessage(
+                                            messages.collectionSuffixStrip
+                                          )}
+                                        </option>
+                                        <option value="add">
+                                          {intl.formatMessage(
+                                            messages.collectionSuffixAdd
+                                          )}
+                                        </option>
+                                      </Field>
+                                      <div className="label-tip mt-1">
+                                        {intl.formatMessage(
+                                          messages.collectionSuffixHelp
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             </div>
                           )}

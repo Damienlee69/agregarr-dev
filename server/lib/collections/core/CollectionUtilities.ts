@@ -1590,14 +1590,9 @@ export function filterItemsByPosition<T extends { originalPosition: number }>(
 export function combinePreviewMissingItems<
   T extends { tmdbId?: number; mediaType: string; originalPosition: number }
 >(groups: T[][], maxItems?: number): T[] {
-  // Position-filter per source before dedupe, as the sync does
-  const seen = new Set<string>();
-  return filterItemsByPosition(groups.flat(), maxItems).filter((item) => {
-    const key = `${item.tmdbId}-${item.mediaType}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  return deduplicateMissingItems(
+    filterItemsByPosition(groups.flat(), maxItems)
+  );
 }
 
 /**
@@ -2029,6 +2024,26 @@ export async function applyCollectionExclusions(
   }
 }
 
+export function deduplicateMissingItems<
+  T extends { mediaType: string; tmdbId?: number; tvdbId?: number }
+>(items: T[]): T[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    const tmdb =
+      item.tmdbId && item.tmdbId > 0
+        ? `${item.mediaType}:tmdb:${item.tmdbId}`
+        : undefined;
+    const tvdb =
+      item.mediaType === 'tv' && item.tvdbId
+        ? `tv:tvdb:${item.tvdbId}`
+        : undefined;
+    const duplicate = (tmdb && seen.has(tmdb)) || (tvdb && seen.has(tvdb));
+    if (tmdb) seen.add(tmdb);
+    if (tvdb) seen.add(tvdb);
+    return !duplicate;
+  });
+}
+
 /**
  * Process missing items using the appropriate download service based on collection config
  * Routes to either Overseerr request workflow or direct *arr download workflow
@@ -2267,24 +2282,8 @@ export function extractTmdbIdFromGuids(
 async function getAllLibraryItems(
   plexClient: PlexAPI,
   libraryKey: string
-): Promise<
-  {
-    ratingKey: string;
-    title: string;
-    addedAt?: number;
-    releaseDate?: number;
-    editionTitle?: string;
-    Guid?: { id: string }[];
-  }[]
-> {
-  const allItems: {
-    ratingKey: string;
-    title: string;
-    addedAt?: number;
-    releaseDate?: number;
-    editionTitle?: string;
-    Guid?: { id: string }[];
-  }[] = [];
+): Promise<LibraryItemsCache[string]> {
+  const allItems: LibraryItemsCache[string] = [];
   let offset = 0;
   const pageSize = 200; // Larger page size for efficiency
 
@@ -2307,9 +2306,11 @@ async function getAllLibraryItems(
       return {
         ratingKey: item.ratingKey,
         title: item.title,
+        type: item.type,
         addedAt: item.addedAt,
         releaseDate,
         editionTitle: item.editionTitle,
+        guid: item.guid,
         Guid: item.Guid,
       };
     });
@@ -2332,9 +2333,11 @@ export interface LibraryItemsCache {
   [libraryKey: string]: {
     ratingKey: string;
     title: string;
+    type?: 'movie' | 'show' | 'season' | 'episode';
     addedAt?: number;
     releaseDate?: number; // Converted from originallyAvailableAt string to Unix timestamp
     editionTitle?: string;
+    guid?: string;
     Guid?: { id: string }[];
   }[];
 }
@@ -2376,7 +2379,7 @@ export async function prefetchAllLibraryItems(
             libraryKey: library.key,
           }
         );
-        return { libraryKey: library.key, items: [] };
+        throw error;
       }
     });
 
@@ -2444,11 +2447,17 @@ export async function findPlexItemsByTmdbIds(
     return results;
   }
 
+  const retrySelectedLibrary = Boolean(
+    libraryCache &&
+      targetLibraryId &&
+      !libraryCache[targetLibraryId] &&
+      !forDuplicateDetection
+  );
   try {
     // OPTIMIZATION: Use cached library data if available, otherwise fetch fresh data
     let libraries: { key: string; title: string; type: string }[];
 
-    if (libraryCache) {
+    if (libraryCache && !retrySelectedLibrary) {
       // Use cached data - no API calls needed!
       libraries = Object.keys(libraryCache).map((key) => ({
         key,
@@ -2472,7 +2481,14 @@ export async function findPlexItemsByTmdbIds(
       libraries = allLibraries.filter(
         (library) => library.type === 'movie' || library.type === 'show'
       );
-      // No library cache available, fetching fresh data
+      if (
+        retrySelectedLibrary &&
+        !libraries.some((lib) => lib.key === targetLibraryId)
+      ) {
+        throw new Error(
+          `Plex library ${targetLibraryId} was not found during the live lookup`
+        );
+      }
     }
 
     // Organize lookups by media type for efficient querying
@@ -2484,7 +2500,7 @@ export async function findPlexItemsByTmdbIds(
     // Query movie libraries
     if (movieLookups.length > 0) {
       let movieLibraries = libraries.filter(
-        (lib) => lib.type === 'movie' || libraryCache
+        (lib) => lib.type === 'movie' || lib.type === 'unknown'
       );
 
       // If targetLibraryId is specified and we're NOT doing duplicate detection, filter to target library
@@ -2594,7 +2610,7 @@ export async function findPlexItemsByTmdbIds(
     // Query TV libraries
     if (tvLookups.length > 0) {
       let tvLibraries = libraries.filter(
-        (lib) => lib.type === 'show' || libraryCache
+        (lib) => lib.type === 'show' || lib.type === 'unknown'
       );
 
       // If targetLibraryId is specified and we're NOT doing duplicate detection, filter to target library
@@ -2828,6 +2844,7 @@ export async function findPlexItemsByTmdbIds(
       error: error instanceof Error ? error.message : 'Unknown error',
       totalLookups: tmdbLookups.length,
     });
+    if (retrySelectedLibrary) throw error;
   }
 
   return results;
@@ -2988,7 +3005,10 @@ export async function findPlexItemsByTitle(
 /**
  * Get the current sync counter for a multi-source collection
  */
-export function getCollectionSyncCounter(configId: string): number {
+export function getCollectionSyncCounter(
+  configId: string,
+  initialValue = 0
+): number {
   try {
     const settings = getSettings();
     const collectionConfigs = settings.plex.collectionConfigs || [];
@@ -2999,19 +3019,19 @@ export function getCollectionSyncCounter(configId: string): number {
         label: 'Collection Utilities',
         configId,
       });
-      return 0;
+      return initialValue;
     }
 
     // Get sync counter from config (with type assertion for extended properties)
     const extendedConfig = config as typeof config & { syncCounter?: number };
-    return extendedConfig.syncCounter || 0;
+    return extendedConfig.syncCounter ?? initialValue;
   } catch (error) {
     logger.error(`Failed to get sync counter for ${configId}: ${error}`, {
       label: 'Collection Utilities',
       configId,
       error: error instanceof Error ? error.message : String(error),
     });
-    return 0;
+    return initialValue;
   }
 }
 

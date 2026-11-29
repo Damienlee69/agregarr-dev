@@ -530,7 +530,7 @@ describe('getBasePosterForOverlay driven by resolveBasePosterSource (fork#110)',
         {}
       )
     ).rejects.toThrow(
-      'it appears to be our own overlay and no original poster is tracked'
+      /no original poster is tracked\. Reset this poster in Plex/
     );
 
     expect(storeBasePoster).not.toHaveBeenCalled();
@@ -603,5 +603,71 @@ describe('getBasePosterForOverlay driven by resolveBasePosterSource (fork#110)',
 
     // Fails closed before ever attempting the recovery download.
     expect(axiosGet).not.toHaveBeenCalled();
+  });
+});
+
+describe('downloadAllBasePosterForLibrary overlay guard', () => {
+  function bulkPlexApi(): PlexAPI {
+    return {
+      getLibraryContents: vi.fn().mockResolvedValue({
+        items: [
+          { ratingKey: '1', title: 'Overlaid' },
+          { ratingKey: '2', title: 'Clean' },
+        ],
+        totalSize: 2,
+      }),
+      getPreferredBasePosterUrl: vi
+        .fn()
+        .mockImplementation(async (rk: string) => `http://plex/thumb/${rk}`),
+    } as unknown as PlexAPI;
+  }
+
+  it('skips items whose Plex poster is an Agregarr overlay and saves clean ones', async () => {
+    vi.spyOn(
+      plexBasePosterManager as any,
+      'downloadFromPlex'
+    ).mockImplementation(async (...args: unknown[]) =>
+      args[2] === '1'
+        ? Buffer.from('fake jpeg bytes overlay applied by Agregarr trailer')
+        : Buffer.from('plain poster bytes')
+    );
+    const store = vi
+      .spyOn(plexBasePosterManager, 'storeBasePoster')
+      .mockResolvedValue('x.jpg');
+
+    const onProgress = vi.fn();
+    const result = await plexBasePosterManager.downloadAllBasePosterForLibrary(
+      bulkPlexApi(),
+      'lib-1',
+      onProgress
+    );
+
+    expect(result).toEqual({ success: 1, failed: 0, skippedOverlaid: 1 });
+    expect(onProgress).toHaveBeenLastCalledWith(2, 2, 0, 1);
+    expect(store).toHaveBeenCalledTimes(1);
+    expect(store.mock.calls[0][2]).toBe('2');
+  });
+});
+
+describe('downloadAllBasePosterForLibrary progress', () => {
+  it('reports items without a poster to the progress callback', async () => {
+    const plexApi = {
+      getLibraryContents: vi.fn().mockResolvedValue({
+        items: [{ ratingKey: '1', title: 'No poster' }],
+        totalSize: 1,
+      }),
+      getPreferredBasePosterUrl: vi.fn().mockResolvedValue(null),
+    } as unknown as PlexAPI;
+    const onProgress = vi.fn();
+
+    const result = await plexBasePosterManager.downloadAllBasePosterForLibrary(
+      plexApi,
+      'lib-1',
+      onProgress
+    );
+
+    expect(result.failed).toBe(1);
+    expect(onProgress).toHaveBeenCalledTimes(1);
+    expect(onProgress).toHaveBeenLastCalledWith(1, 1, 1, 0);
   });
 });

@@ -12,6 +12,7 @@ import { OriginalsCollectionSync } from '@server/lib/collections/sources/origina
 import { templateEngine } from '@server/lib/collections/utils/TemplateEngine';
 import { TimeRestrictionUtils } from '@server/lib/collections/utils/TimeRestrictionUtils';
 import collectionsSync from '@server/lib/collectionsSync';
+import rotationGroupService from '@server/lib/rotation/RotationGroupService';
 import type {
   CollectionConfig,
   MultiSourceCombineMode,
@@ -20,6 +21,8 @@ import type {
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { isAuthenticated } from '@server/middleware/auth';
+import { clearNulledFields } from '@server/utils/clearNulledFields';
+import { withSupportedTargetUser } from '@server/utils/targetUserSupport';
 import { Router } from 'express';
 
 // Plex label can be either a string or an object with a tag property
@@ -139,11 +142,11 @@ export function validateExternalUrl(
         }
         break;
       case 'mdblist':
-        if (!urlObj.pathname.match(/^\/lists\/[^/]+\/[^/?]+\/?$/)) {
+        if (!urlObj.pathname.match(/^\/lists\/(?:\d+|[^/]+\/[^/?]+)\/?$/)) {
           return {
             isValid: false,
             error:
-              'Invalid MDBList list URL format. Expected: https://mdblist.com/lists/username/listname',
+              'Invalid MDBList list URL format. Expected: https://mdblist.com/lists/username/listname or https://mdblist.com/lists/123456',
           };
         }
         break;
@@ -170,20 +173,18 @@ export function validateExternalUrl(
         }
         break;
       case 'anilist': {
-        // Accept a wide range of AniList URL patterns including:
-        // - https://anilist.co/user/:username/animelist/:listname (personal animelists)
-        // - https://anilist.co/list/:listname
-        // - https://anilist.co/search/anime?... (with optional additional path segments like /this-season, /popular)
-        // - single item pages: /anime/:id
+        // Patterns the sync handles:
+        // - https://anilist.co/user/:username/animelist/:listname (custom lists)
+        // - https://anilist.co/search/anime?... (with optional path segment like /this-season, /popular)
         const anilistPattern =
-          /^(?:\/user\/[^/]+\/(?:animelist|list)\/[^/?]+|\/(?:animelist|list)\/[^/?]+|\/search\/anime(?:\/[^/?]+)?|\/anime\/?\d+)(?:\/)?$/;
+          /^(?:\/user\/[^/]+\/(?:animelist|list)\/[^/?]+|\/search\/anime(?:\/[^/?]+)?)(?:\/)?$/;
 
         // Allow the pattern to match either the pathname or a search path with query params
         if (!urlObj.pathname.match(anilistPattern)) {
           return {
             isValid: false,
             error:
-              'Invalid AniList URL format. Expected one of: user animelist, /list/, /search/anime or /anime/:id',
+              'Invalid AniList URL format. Expected one of: https://anilist.co/user/username/animelist/listname or https://anilist.co/search/anime?...',
           };
         }
 
@@ -473,7 +474,7 @@ collectionsRoutes.put('/:id/settings', isAuthenticated(), async (req, res) => {
         const newConfigId = IdGenerator.generateId();
 
         // Create new config based on existing config settings
-        const newConfig: CollectionConfig = {
+        const newConfig: CollectionConfig = withSupportedTargetUser({
           ...existingConfig, // Copy all settings from the base config
           ...req.body, // Apply user changes
           id: newConfigId,
@@ -489,7 +490,7 @@ collectionsRoutes.put('/:id/settings', isAuthenticated(), async (req, res) => {
           collectionRatingKey: undefined, // New collection doesn't exist in Plex yet
           sortOrderHome: existingConfig.sortOrderHome,
           sortOrderLibrary: existingConfig.sortOrderLibrary,
-        };
+        });
 
         // Add to configs array
         configs.push(newConfig);
@@ -744,7 +745,7 @@ collectionsRoutes.put('/:id/settings', isAuthenticated(), async (req, res) => {
       }
 
       // Merge settings while preserving computed fields and library-specific fields
-      let updatedConfig: CollectionConfig = {
+      let updatedConfig: CollectionConfig = withSupportedTargetUser({
         ...configToUpdate, // Preserve all existing fields including computed ones
         ...req.body, // Apply user changes
         name: processedName, // Use processed template name
@@ -783,7 +784,9 @@ collectionsRoutes.put('/:id/settings', isAuthenticated(), async (req, res) => {
         lastSyncWarning: configToUpdate.lastSyncWarning, // Sync warnings are per-library
         lastSyncWarningAt: configToUpdate.lastSyncWarningAt, // Sync warning timestamp is per-library
         missing: configToUpdate.missing, // Missing status is per-library (can exist in one library but not another)
-      };
+      });
+
+      updatedConfig = clearNulledFields(updatedConfig, req.body);
 
       if (
         pendingRepositionRank !== undefined &&
@@ -891,6 +894,7 @@ collectionsRoutes.put('/:id/settings', isAuthenticated(), async (req, res) => {
 
     settings.plex.collectionConfigs = configs;
     settings.save();
+    rotationGroupService.reassertManagedFields();
 
     // Update individual collection scheduler for edited collections only
     try {
@@ -1349,6 +1353,9 @@ collectionsRoutes.delete('/:id', isAuthenticated(), async (req, res) => {
     // Save updated configs (auto-reordering will handle sort order cleanup)
     settings.plex.collectionConfigs = remainingConfigs;
     settings.save();
+    deletedConfigIds.forEach((cid) =>
+      rotationGroupService.onCollectionDeleted(cid)
+    );
 
     // Deleting a promoted collection leaves a hole in the rank sequence the
     // same way demoting one does - ordering still holds, but the sequence
@@ -1770,7 +1777,7 @@ collectionsRoutes.post('/create', isAuthenticated(), async (req, res) => {
       );
 
       // Create individual config for this library
-      const newConfig = {
+      const newConfig = withSupportedTargetUser({
         ...req.body,
         id: IdGenerator.generateId(),
         libraryId,
@@ -1792,7 +1799,7 @@ collectionsRoutes.post('/create', isAuthenticated(), async (req, res) => {
         // Remove multi-library fields that don't belong in individual configs
         libraryIds: undefined,
         libraryNames: undefined,
-      };
+      });
 
       // Set firstSyncAt for custom sync schedules that use startNow
       if (
@@ -2094,6 +2101,15 @@ collectionsRoutes.post('/sync/cancel', isAuthenticated(), (_req, res) => {
  */
 collectionsRoutes.post('/sync', isAuthenticated(), async (req, res) => {
   try {
+    if (collectionsSync.status.running || collectionsSync.status.pending) {
+      collectionsSync.requestRunAfterCurrent();
+      return res.status(202).json({
+        status: 'queued',
+        message:
+          'A collections sync is already running; another will start when it finishes.',
+      });
+    }
+
     // Start collection sync immediately in background with proper error handling
     collectionsSync.run().catch((error) => {
       logger.error('Background collections sync failed:', error);

@@ -1,5 +1,6 @@
 import { defaultHubConfigService } from '@server/lib/collections/services/DefaultHubConfigService';
 import { preExistingCollectionConfigService } from '@server/lib/collections/services/PreExistingCollectionConfigService';
+import rotationGroupService from '@server/lib/rotation/RotationGroupService';
 import type {
   CollectionConfig,
   PlexHubConfig,
@@ -13,6 +14,10 @@ import {
   partitionForReorder,
   type ReorderableConfig,
 } from '@server/utils/reorderPartition';
+import {
+  withoutTargetUser,
+  withSupportedTargetUser,
+} from '@server/utils/targetUserSupport';
 import { Router, type Response } from 'express';
 
 // Mixed item types from frontend (original config + metadata)
@@ -363,18 +368,22 @@ async function handleManualReordering(
 
   // Apply all changes to settings and save once
   if (finalCollectionConfigs) {
-    settings.plex.collectionConfigs = finalCollectionConfigs;
+    settings.plex.collectionConfigs = finalCollectionConfigs.map(
+      withSupportedTargetUser
+    );
   }
   if (finalHubConfigs) {
-    settings.plex.hubConfigs = finalHubConfigs;
+    settings.plex.hubConfigs = finalHubConfigs.map(withoutTargetUser);
   }
   if (finalPreExistingConfigs) {
-    settings.plex.preExistingCollectionConfigs = finalPreExistingConfigs;
+    settings.plex.preExistingCollectionConfigs =
+      finalPreExistingConfigs.map(withoutTargetUser);
   }
 
   // Single save operation for all changes
   if (finalCollectionConfigs || finalHubConfigs || finalPreExistingConfigs) {
     settings.save();
+    rotationGroupService.reassertManagedFields({ adoptPositions: true });
   }
 
   logger.info(`Manual reordering completed for library ${libraryId}`, {

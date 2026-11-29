@@ -11,6 +11,7 @@ import type {
 import { CollectionSyncErrorType } from '@server/lib/collections/core/types';
 import { clearRemovedCustomArtwork } from '@server/lib/collections/plex/customArtworkCleanup';
 // getCollectionMediaType removed - using items[0]?.type instead
+import { placeholdersEnabled } from '@server/constants/placeholders';
 import type { BaseCollectionSync } from '@server/lib/collections/core/BaseCollectionSync';
 import {
   applyCollectionExclusions,
@@ -19,6 +20,7 @@ import {
   buildSortTitleFromOverride,
   createCollectionLabel,
   createSyncError,
+  deduplicateMissingItems,
   getCollectionSyncCounter,
   getMediaTypeFromLibrary,
   getTargetUserLabel,
@@ -46,6 +48,7 @@ import { TmdbCollectionSync } from '@server/lib/collections/sources/tmdb';
 import { TracearrStatsCollectionSync } from '@server/lib/collections/sources/tracearrStats';
 import { TraktCollectionSync } from '@server/lib/collections/sources/trakt';
 import { TvdbCollectionSync } from '@server/lib/collections/sources/tvdb';
+import { requireAnimeLibraryItems } from '@server/lib/collections/utils/AnimeProviderIndex';
 import { TimeRestrictionUtils } from '@server/lib/collections/utils/TimeRestrictionUtils';
 import type { CollectionItemWithPoster } from '@server/lib/posterGeneration';
 import { generatePoster } from '@server/lib/posterStorage';
@@ -223,6 +226,29 @@ export class MultiSourceOrchestrator {
         return { created: 0, updated: 0 };
       }
 
+      const itemGroups: CollectionItem[][] = [];
+      const missingItemGroups: MissingItem[][] = [];
+
+      // For cycle_lists mode, only fetch from the active source
+      // For other modes, fetch from all sources
+      const sourcesToFetch =
+        config.combineMode === 'cycle_lists'
+          ? [
+              config.sources[
+                (getCollectionSyncCounter(config.id, -1) + 1) %
+                  config.sources.length
+              ],
+            ]
+          : config.sources;
+
+      if (
+        sourcesToFetch.some(
+          (source) => source.type === 'anilist' || source.type === 'myanimelist'
+        )
+      ) {
+        requireAnimeLibraryItems(libraryCache, config.libraryId);
+      }
+
       // Increment sync counter for cycle_lists mode
       if (config.combineMode === 'cycle_lists') {
         const newCounter = incrementCollectionSyncCounter(config.id);
@@ -236,20 +262,6 @@ export class MultiSourceOrchestrator {
           }
         );
       }
-
-      const itemGroups: CollectionItem[][] = [];
-      const missingItemGroups: MissingItem[][] = [];
-
-      // For cycle_lists mode, only fetch from the active source
-      // For other modes, fetch from all sources
-      const sourcesToFetch =
-        config.combineMode === 'cycle_lists'
-          ? [
-              config.sources[
-                getCollectionSyncCounter(config.id) % config.sources.length
-              ],
-            ]
-          : config.sources;
 
       logger.debug(
         `Fetching from ${sourcesToFetch.length} source(s) for ${config.combineMode} mode`,
@@ -785,7 +797,7 @@ export class MultiSourceOrchestrator {
       // Handle placeholder creation for missing items using unified flow
       // This respects the createPlaceholdersForMissing checkbox on the parent config
       if (
-        parentConfig.createPlaceholdersForMissing &&
+        placeholdersEnabled(parentConfig) &&
         missingItems &&
         missingItems.length > 0
       ) {
@@ -1188,18 +1200,7 @@ export class MultiSourceOrchestrator {
         // For all other modes, combine ALL missing items from ALL sources
         const allMissingItems = missingItemGroups.flat();
 
-        // Remove duplicates based on tmdbId and mediaType
-        const uniqueMissingItems = allMissingItems.reduce(
-          (acc, item) => {
-            const key = `${item.tmdbId}-${item.mediaType}`;
-            if (!acc.seen.has(key)) {
-              acc.seen.add(key);
-              acc.items.push(item);
-            }
-            return acc;
-          },
-          { seen: new Set<string>(), items: [] as MissingItem[] }
-        ).items;
+        const uniqueMissingItems = deduplicateMissingItems(allMissingItems);
 
         logger.debug(
           `Combined missing items from ${missingItemGroups.length} sources`,
@@ -2867,6 +2868,8 @@ export class MultiSourceOrchestrator {
           mediaType,
           items: posterItems,
           autoPosterTemplate: config.autoPosterTemplate, // Use configured template or default
+          itemCount: items.length,
+          conditionCollectionType: 'multi-source',
           ...(dynamicPlatformLogo && { dynamicLogo: dynamicPlatformLogo }), // Pass dynamic logo if available
         },
         `${
@@ -3461,6 +3464,7 @@ export class MultiSourceOrchestrator {
         boxoffice: 'Box Office',
         recommendations: 'Recommendations',
         watchlist: 'Watchlist',
+        random: 'Random Lists',
       },
       tmdb: {
         trending_day: 'Trending Today',
@@ -3468,11 +3472,13 @@ export class MultiSourceOrchestrator {
         popular: 'Popular',
         top_rated: 'Top Rated',
         advanced_custom_tmdb: 'Custom Advanced Filters',
+        random: 'Random Lists',
       },
       imdb: {
         top_250: 'Top 250',
         popular: 'Popular (Meter)',
         boxoffice: 'Box Office',
+        random: 'Random Lists',
       },
       letterboxd: {
         random: 'Random Letterboxd Collection',
@@ -3524,6 +3530,8 @@ export class MultiSourceOrchestrator {
         movie: 'Top Anime Movies',
         ova: 'Top OVA Series',
         special: 'Top Anime Specials',
+        bypopularity: 'Most Popular Anime',
+        favorite: 'Most Favorited Anime',
       },
       mdblist: {
         user_lists: 'My Personal List',
@@ -3538,6 +3546,7 @@ export class MultiSourceOrchestrator {
       comingsoon: {
         monitored: 'Coming Soon',
         trakt_anticipated: 'Coming Soon',
+        tmdb_anticipated: 'Coming Soon',
       },
     };
 

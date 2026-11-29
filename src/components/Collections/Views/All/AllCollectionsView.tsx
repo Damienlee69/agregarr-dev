@@ -22,13 +22,16 @@ import Button from '@app/components/Common/Button';
 import ConfirmButton from '@app/components/Common/ConfirmButton';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
+import RotationBadge from '@app/components/Rotation/RotationBadge';
 import { useCollectionEdit } from '@app/hooks/collections/useCollectionEdit';
 import { useCollectionExport } from '@app/hooks/collections/useCollectionExport';
+import useRotationMembership from '@app/hooks/rotation/useRotationMembership';
 import type { CollectionFormConfig, Library } from '@app/types/collections';
 import {
   linkCollectionConfig,
   unlinkCollectionConfig,
 } from '@app/utils/collections/linkingHandlers';
+import { pendingCollectionName } from '@app/utils/collections/sortTitle';
 import {
   ArrowDownTrayIcon,
   ArrowUpTrayIcon,
@@ -37,6 +40,7 @@ import {
   PencilSquareIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
+import { placeholdersEnabled } from '@server/constants/placeholders';
 import type {
   PlexHubConfig,
   PreExistingCollectionConfig,
@@ -136,6 +140,7 @@ const AllCollectionsView: React.FC = () => {
     error: preExistingError,
     mutate: revalidatePreExisting,
   } = useSWR('/api/v1/preexisting');
+  const { map: rotationMap } = useRotationMembership();
 
   // Local state for linking operations
   const [localCollectionConfigs, setLocalCollectionConfigs] = useState<
@@ -232,7 +237,11 @@ const AllCollectionsView: React.FC = () => {
 
         collections.push({
           id: `preExisting-${preExistingConfig.id}`,
-          name: preExistingConfig.name,
+          name: pendingCollectionName(
+            preExistingConfig.name,
+            preExistingConfig.collectionSuffixMode,
+            preExistingConfig.collectionSuffixRenameFailed
+          ),
           type: 'preExisting',
           configType: 'preExisting',
           libraryName:
@@ -502,6 +511,9 @@ const AllCollectionsView: React.FC = () => {
         ...(preExistingConfig.sortTitleOverride !== undefined && {
           sortTitleOverride: preExistingConfig.sortTitleOverride,
         }),
+        ...(preExistingConfig.collectionSuffixMode && {
+          collectionSuffixMode: preExistingConfig.collectionSuffixMode,
+        }),
         ...(preExistingConfig.customTheme && {
           customTheme: preExistingConfig.customTheme,
         }),
@@ -666,6 +678,11 @@ const AllCollectionsView: React.FC = () => {
             const isHub = collection.type === 'hub';
             const isCollection = collection.type === 'collection';
             const isPreExisting = collection.type === 'preExisting';
+            const membership = isHub
+              ? undefined
+              : rotationMap[
+                  `${collection.type}:${collection.originalConfig?.id}`
+                ];
 
             // Handle different config types - work with native types directly
             let visibilityConfig:
@@ -750,6 +767,7 @@ const AllCollectionsView: React.FC = () => {
                       {/* Collection Type Badge - Removed for Agregarr collections */}
                       {isHub && <PlexDefaultBadge />}
                       {isPreExisting && <PreExistingBadge withBorder={true} />}
+                      {membership && <RotationBadge membership={membership} />}
 
                       {/* Enhanced Source & Subtype Badge (for regular collections only) */}
                       {isCollection &&
@@ -801,10 +819,9 @@ const AllCollectionsView: React.FC = () => {
                       {/* Placeholders Badge - Shows when create placeholders is enabled for collections */}
                       {isCollection && collection.originalConfig && (
                         <PlaceholdersBadge
-                          createPlaceholdersForMissing={
-                            (collection.originalConfig as CollectionFormConfig)
-                              .createPlaceholdersForMissing
-                          }
+                          createPlaceholdersForMissing={placeholdersEnabled(
+                            collection.originalConfig as CollectionFormConfig
+                          )}
                         />
                       )}
 
