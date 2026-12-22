@@ -35,11 +35,14 @@ import {
   movieReleaseInfoFromTmdb,
   seriesPremiereAirDate,
 } from './releaseDateContext';
+import type { SeerrRequestIndex } from './seerrRequests';
+import { seerrFieldsForItem } from './seerrRequests';
 import {
   mergeSonarrEpisodes,
   summariseSonarrEpisodeLists,
   type NextEpisodeTargets,
   type SonarrEpisodeRow,
+  type SonarrEpisodeScope,
   type SonarrEpisodeSummary,
 } from './sonarrEpisodeSummary';
 import { toTmdbRatingContext, usesTmdbRatingFields } from './tmdbRatingPolicy';
@@ -361,7 +364,8 @@ export async function buildRenderContext(
   maintainerrCollections?: MaintainerrCollection[],
   preloadedImdbRatings?: Map<string, number | null>,
   requiredContextFields?: Set<string>,
-  seasonFallback: SeasonFallback = NO_SEASON_FALLBACK
+  seasonFallback: SeasonFallback = NO_SEASON_FALLBACK,
+  seerrIndex?: SeerrRequestIndex
 ): Promise<BuildRenderContextResult> {
   // Track if critical APIs failed (IMDb rating is critical for rating overlays)
   let criticalApiFailed = false;
@@ -1249,6 +1253,14 @@ export async function buildRenderContext(
     }
   }
 
+  // Season and episode artwork gets its fields from the caller, keyed by the show's TMDB id
+  if (seerrIndex && (item.type === 'movie' || item.type === 'show')) {
+    const seerr = seerrFieldsForItem(seerrIndex, tmdbId, {
+      mediaType: item.type === 'movie' ? 'movie' : 'tv',
+    });
+    if (seerr) Object.assign(context, seerr);
+  }
+
   return { context, criticalApiFailed };
 }
 
@@ -1847,16 +1859,17 @@ export function nextEpisodeTargets(
  * Untracked shows get nothing; a failed instance flags fetchStatus (fork#35).
  */
 export async function fetchSonarrEpisodeContext(
-  tmdbId: number,
+  tmdbId: number | undefined,
   tvdbId: number | undefined,
   sonarrCache?: Map<string, SonarrSeries[]>,
   fetchStatus?: { failed: boolean },
-  targets?: NextEpisodeTargets
+  targets?: NextEpisodeTargets,
+  scope?: SonarrEpisodeScope
 ): Promise<SonarrEpisodeSummary> {
   const instances = (getSettings().sonarr ?? []).filter((s) => s.hostname);
   if (instances.length === 0) return {};
   let resolvedTvdbId = tvdbId;
-  if (!resolvedTvdbId) {
+  if (!resolvedTvdbId && tmdbId) {
     try {
       const show = await new TheMovieDb().getTvShow({ tvId: tmdbId });
       resolvedTvdbId = show.external_ids?.tvdb_id;
@@ -1896,7 +1909,7 @@ export async function fetchSonarrEpisodeContext(
       return {};
     }
   }
-  return tracked ? summariseSonarrEpisodeLists(lists, targets) : {};
+  return tracked ? summariseSonarrEpisodeLists(lists, targets, scope) : {};
 }
 
 // Sonarr episodeCount = (monitored AND aired) OR hasFile, so this survives unmonitored deletes

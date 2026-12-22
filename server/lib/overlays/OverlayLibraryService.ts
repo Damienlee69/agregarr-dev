@@ -117,6 +117,18 @@ import {
 import { restoreSeasonBasePoster } from './seasonPosterRestore';
 import { calculateSeasonImdbRatings } from './seasonRatingPolicy';
 import {
+  getSeerrRequests,
+  indexSeerrRequests,
+  readsSeerrFields,
+  seerrFieldsForItem,
+  SEERR_OUTAGE_SKIP_MESSAGE,
+  type SeerrFetch,
+  type SeerrFields,
+  type SeerrJobResult,
+  type SeerrRequestIndex,
+} from './seerrRequests';
+import { sonarrChildScope } from './sonarrEpisodeSummary';
+import {
   extractTmdbId,
   getTmdbEpisodeRatingContext,
   getTmdbSeasonRatingContext,
@@ -163,6 +175,8 @@ export interface OverlayBatchOptions {
   skipRankRefresh?: boolean;
   /** The calling job's fetch (see `maintainerrForJob`); omitted, the short-lived cache. */
   fetchMaintainerr?: MaintainerrFetch;
+  /** The calling job's Seerr fetch (see `seerrForJob`); omitted, the short-lived cache. */
+  fetchSeerr?: SeerrFetch;
   /** Full sync's possible placeholder shows; Specials of other shows skip the show lookup */
   placeholderShowKeys?: ReadonlySet<string>;
   onItemStart?: (item: OverlayItemInput) => void;
@@ -277,6 +291,9 @@ function drawsCountdown(
     : readsMaintainerrFields(templateFields);
 }
 
+const SEERR_SHOW_SKIP_MESSAGE =
+  'The show or season could not be identified for its Seerr request; artwork was left unchanged';
+
 const MAINTAINERR_OUTAGE_SKIP_MESSAGE =
   'Maintainerr could not be reached; artwork was left unchanged';
 
@@ -351,11 +368,18 @@ class OverlayLibraryService {
   // Short enough to always be fresher than the 7-day episode cache TTL, long
   // enough to cover one sync cycle's worth of per-collection calls.
   private static readonly AGGREGATION_MEMO_TTL_MS = 10 * 60 * 1000;
+  private static readonly MAX_ABSENT_CHECKS = 100;
 
   private sharedMaintainerr?: {
     settingsKey: string;
     expiresAt: number;
     fetch: MaintainerrFetch;
+  };
+
+  private sharedSeerr?: {
+    settingsKey: string;
+    expiresAt: number;
+    fetch: SeerrFetch;
   };
 
   // Pre-fetched IMDb ratings for batch optimization (global, keyed by IMDb ID)
@@ -754,6 +778,68 @@ class OverlayLibraryService {
     // One key for every library, so a failure waits out the minute instead of retrying
     const fetch: MaintainerrFetch = () => fetchForJob('');
     this.sharedMaintainerr = {
+      settingsKey,
+      expiresAt: Date.now() + 60_000,
+      fetch,
+    };
+    return fetch;
+  }
+
+  /** The show's TMDB id from metadata already fetched; undefined when the show was not among it. */
+  private showTmdbIdFrom(
+    known: ReadonlyMap<string, PlexMetadata>,
+    showKey: string
+  ): { tmdbId: number | undefined } | undefined {
+    const show = known.get(showKey);
+    return show ? { tmdbId: extractTmdbId(show.Guid) } : undefined;
+  }
+
+  /**
+   * One Seerr request list for a whole job, fetched the first time a batch needs it.
+   * An unreachable result is retried once for each library after the first, and
+   * warned about once.
+   */
+  public seerrForJob(): SeerrFetch {
+    let result: Promise<SeerrJobResult> | undefined;
+    let warned = false;
+    const libraries = new Set<string>();
+    const load = async (): Promise<SeerrJobResult> => {
+      const listed = await getSeerrRequests();
+      return listed.status === 'ok'
+        ? { status: 'ok', index: indexSeerrRequests(listed.requests) }
+        : listed;
+    };
+    return async (libraryId) => {
+      const newLibrary = !libraries.has(libraryId);
+      libraries.add(libraryId);
+      if (!result || (newLibrary && (await result).status === 'unreachable')) {
+        result = load();
+      }
+      const fetched = await result;
+      if (fetched.status === 'unreachable' && !warned) {
+        warned = true;
+        logger.warn(
+          `Seerr unreachable${
+            fetched.hint ? ` (${fetched.hint})` : ''
+          } - leaving request status posters unchanged`,
+          { label: 'OverlayLibrary' }
+        );
+      }
+      return fetched;
+    };
+  }
+
+  /** For one-item jobs: one job a minute, so queued triggers don't each wait out a timeout. */
+  private sharedSeerrFetch(): SeerrFetch {
+    const settingsKey = JSON.stringify(getSettings().overseerr ?? null);
+    const shared = this.sharedSeerr;
+    if (shared?.settingsKey === settingsKey && Date.now() < shared.expiresAt) {
+      return shared.fetch;
+    }
+
+    const fetchForJob = this.seerrForJob();
+    const fetch: SeerrFetch = () => fetchForJob('');
+    this.sharedSeerr = {
       settingsKey,
       expiresAt: Date.now() + 60_000,
       fetch,
@@ -1770,7 +1856,8 @@ class OverlayLibraryService {
   async applyOverlaysToLibrary(
     libraryId: string,
     checkCancelled?: () => boolean,
-    fetchMaintainerr = this.maintainerrForJob()
+    fetchMaintainerr = this.maintainerrForJob(),
+    fetchSeerr = this.seerrForJob()
   ): Promise<void> {
     // Mutex: wait for any in-progress job to complete before starting
     // Loop to handle multiple waiters waking up simultaneously
@@ -1855,7 +1942,8 @@ class OverlayLibraryService {
         libraryId,
         config,
         combinedCheckCancelled,
-        fetchMaintainerr
+        fetchMaintainerr,
+        fetchSeerr
       );
 
       // Mark completed (stays in map for TTL period)
@@ -1900,7 +1988,8 @@ class OverlayLibraryService {
     libraryId: string,
     config: OverlayLibraryConfig | null,
     checkCancelled: (() => boolean) | undefined,
-    fetchMaintainerr: MaintainerrFetch
+    fetchMaintainerr: MaintainerrFetch,
+    fetchSeerr: SeerrFetch
   ): Promise<void> {
     try {
       // Initialize caches at start of job (creates if needed, doesn't clear existing)
@@ -2139,6 +2228,18 @@ class OverlayLibraryService {
           : undefined;
       const skipMainOnOutage =
         maintainerrResult.status === 'unreachable' && mainDrawsCountdown;
+      const seerrResult: SeerrJobResult = readsSeerrFields(
+        mainRequiredContextFields
+      )
+        ? await fetchSeerr(libraryId)
+        : { status: 'unavailable' };
+      const seerrIndex =
+        seerrResult.status === 'ok' ? seerrResult.index : undefined;
+      const mainOutageMessage = skipMainOnOutage
+        ? MAINTAINERR_OUTAGE_SKIP_MESSAGE
+        : seerrResult.status === 'unreachable'
+        ? SEERR_OUTAGE_SKIP_MESSAGE
+        : undefined;
 
       // Get library items from Plex
       const plexApi = await getPlexApi();
@@ -2366,13 +2467,13 @@ class OverlayLibraryService {
           p.currentTarget = 'main';
         });
 
-        if (skipMainOnOutage) {
+        if (mainOutageMessage) {
           this.updateProgress(libraryId, (p) => {
             this.recordProgressOutcome(
               p,
               { ratingKey: item.ratingKey, title: item.title, target: 'main' },
               'skipped',
-              MAINTAINERR_OUTAGE_SKIP_MESSAGE
+              mainOutageMessage
             );
           });
           return;
@@ -2405,7 +2506,10 @@ class OverlayLibraryService {
             false,
             collectionMembership,
             !!config.enableEpisodeScanning &&
-              !!config.qualityMonitoredSeasonsOnly
+              !!config.qualityMonitoredSeasonsOnly,
+            undefined,
+            undefined,
+            seerrIndex
           );
 
           this.updateProgress(libraryId, (p) => {
@@ -2491,6 +2595,7 @@ class OverlayLibraryService {
             checkCancelled,
             skipRankRefresh: true,
             fetchMaintainerr,
+            fetchSeerr,
             placeholderShowKeys,
             onItemStart: (item) => {
               this.updateProgress(libraryId, (p) => {
@@ -2579,7 +2684,8 @@ class OverlayLibraryService {
           maintainerrResult,
           fullSyncSeasonImdbRatings,
           checkCancelled,
-          collectionMembership
+          collectionMembership,
+          fetchSeerr
         );
 
         // Cancellation is checked BEFORE resolutionComplete: a run can resolve
@@ -2909,6 +3015,10 @@ class OverlayLibraryService {
       }
 
       const plexApi = new PlexAPI({ plexToken: admin.plexToken });
+      const knownPlaceholderShows = options.placeholderShowKeys;
+      const isPlaceholderShow = knownPlaceholderShows
+        ? (showKey: string) => knownPlaceholderShows.has(showKey)
+        : plexPlaceholderShowResolver(plexApi);
 
       // Build collection membership map if any template uses collection conditions
       const { templatesReadContextField } = await import(
@@ -3089,6 +3199,7 @@ class OverlayLibraryService {
         readsMaintainerrFields(await this.templateFields(sortedTemplates));
       const fetchMaintainerr =
         options.fetchMaintainerr ?? this.sharedMaintainerrFetch();
+      const fetchSeerr = options.fetchSeerr ?? this.sharedSeerrFetch();
       const previousRequiredContextFields =
         this.requiredContextFieldsByLibrary.get(libraryId);
       this.requiredContextFieldsByLibrary.set(libraryId, requiredContextFields);
@@ -3280,6 +3391,32 @@ class OverlayLibraryService {
                 continue;
               }
 
+              if (
+                target === 'season' &&
+                (
+                  await partitionPlaceholderSeasons(
+                    [itemMetadata],
+                    isPlaceholderShow
+                  )
+                ).skipped.length > 0
+              ) {
+                logger.info(
+                  'Skipped placeholder seasons without their own poster',
+                  {
+                    label: 'OverlayLibrary',
+                    libraryId,
+                    ratingKey: outcomeItem.ratingKey,
+                    skipped: 1,
+                  }
+                );
+                reportOutcome(
+                  'skipped',
+                  outcomeItem,
+                  PLACEHOLDER_SEASON_SKIP_MESSAGE
+                );
+                continue;
+              }
+
               const itemTemplates = sortedTemplates.filter((template) =>
                 targetsArtwork(template.getTags(), target)
               );
@@ -3351,6 +3488,12 @@ class OverlayLibraryService {
               const maintainerrResult = posterDrawsCountdown
                 ? await fetchMaintainerr(libraryId)
                 : undefined;
+              // Decided from the target's whole set: IMDb filtering must not hide a Seerr dependency
+              const seerrResult = readsSeerrFields(
+                await this.templateFields(itemTemplates)
+              )
+                ? await fetchSeerr(libraryId)
+                : undefined;
               if (maintainerrResult?.status === 'unreachable') {
                 logger.debug(
                   'Skipping overlay application - Maintainerr unreachable',
@@ -3364,6 +3507,51 @@ class OverlayLibraryService {
                   true
                 );
                 continue;
+              }
+              if (seerrResult?.status === 'unreachable') {
+                logger.debug(
+                  'Skipping overlay application - Seerr unreachable',
+                  { label: 'OverlayLibrary', ratingKey, target }
+                );
+                reportOutcome(
+                  'skipped',
+                  outcomeItem,
+                  SEERR_OUTAGE_SKIP_MESSAGE,
+                  true
+                );
+                continue;
+              }
+              const seerrIndex =
+                seerrResult?.status === 'ok' ? seerrResult.index : undefined;
+              let seerrChildFields: SeerrFields | undefined;
+              if (seerrIndex && (target === 'season' || target === 'episode')) {
+                const seasonNumber =
+                  typeof contextOverrides?.seasonNumber === 'number'
+                    ? contextOverrides.seasonNumber
+                    : target === 'season'
+                    ? itemMetadata.index
+                    : itemMetadata.parentIndex;
+                const showKey =
+                  contextFallbackRatingKey ??
+                  (target === 'season'
+                    ? itemMetadata.parentRatingKey
+                    : itemMetadata.grandparentRatingKey);
+                const show = showKey
+                  ? this.showTmdbIdFrom(batchMeta, showKey)
+                  : undefined;
+                if (!show || seasonNumber == null) {
+                  reportOutcome(
+                    'skipped',
+                    outcomeItem,
+                    SEERR_SHOW_SKIP_MESSAGE,
+                    true
+                  );
+                  continue;
+                }
+                seerrChildFields = seerrFieldsForItem(seerrIndex, show.tmdbId, {
+                  mediaType: 'tv',
+                  seasonNumber,
+                });
               }
               const contextFallbacks =
                 target === 'episode'
@@ -3403,7 +3591,9 @@ class OverlayLibraryService {
                   ? maintainerrResult.collections
                   : undefined,
                 seasonFallbackFor(config),
-                contextOverrides,
+                seerrChildFields
+                  ? { ...contextOverrides, ...seerrChildFields }
+                  : contextOverrides,
                 aggregatedMedia,
                 undefined,
                 contextFallbacks,
@@ -3411,7 +3601,11 @@ class OverlayLibraryService {
                 collectionMembership,
                 !!config.enableEpisodeScanning &&
                   !!config.qualityMonitoredSeasonsOnly,
-                options.placeholderShowKeys
+                options.placeholderShowKeys,
+                batchMeta.has(contextFallbackRatingKey ?? '')
+                  ? batchMeta.get(contextFallbackRatingKey ?? '')?.Guid ?? []
+                  : undefined,
+                target === 'main' ? seerrIndex : undefined
               );
               if (result.skipped) {
                 reportOutcome(
@@ -3534,7 +3728,9 @@ class OverlayLibraryService {
     restoreTrackedBaseForEmptyTemplates = false,
     collectionMembership?: Map<string, string[]>,
     qualityMonitoredSeasonsOnly = false,
-    placeholderShowKeys?: ReadonlySet<string>
+    placeholderShowKeys?: ReadonlySet<string>,
+    parentShowGuids?: readonly { id?: string }[],
+    seerrIndex?: SeerrRequestIndex
   ): Promise<OverlayApplyResult> {
     try {
       // CRITICAL: Derive actual media type from item.type, not library config
@@ -3646,7 +3842,8 @@ class OverlayLibraryService {
         maintainerrCollections,
         this.preloadedImdbRatings,
         this.requiredContextFieldsByLibrary.get(libraryId),
-        seasonFallback
+        seasonFallback,
+        seerrIndex
       );
 
       // If critical APIs failed (e.g., IMDb timeout), skip this item to avoid
@@ -3730,23 +3927,59 @@ class OverlayLibraryService {
       }
 
       let sonarrEpisodeContext: Partial<OverlayRenderContext> = {};
+      const childScope = sonarrChildScope(
+        item,
+        parentShowGuids ?? [],
+        contextOverrides
+      );
+      const isShowItem = actualMediaType === 'show' && !!tmdbId;
+      const episodeListNeeded = isShowItem
+        ? needsSonarrEpisodeList(
+            gatingFields,
+            !!releaseDateInfo?.nextEpisodeAirDate &&
+              isAirDateUpcoming(releaseDateInfo.nextEpisodeAirDate)
+          )
+        : !!childScope &&
+          needsSonarrEpisodeList(await this.templateFields(templates), false);
+      const parentKey =
+        item.type === 'season'
+          ? item.parentRatingKey
+          : (item as { grandparentRatingKey?: string }).grandparentRatingKey;
       if (
-        tmdbId &&
-        actualMediaType === 'show' &&
-        needsSonarrEpisodeList(
-          gatingFields,
-          !!releaseDateInfo?.nextEpisodeAirDate &&
-            isAirDateUpcoming(releaseDateInfo.nextEpisodeAirDate)
-        )
+        episodeListNeeded &&
+        !isShowItem &&
+        parentKey &&
+        !parentShowGuids &&
+        (getSettings().sonarr ?? []).some((sonarr) => sonarr.hostname)
       ) {
-        const episodeFetch = { failed: false };
-        sonarrEpisodeContext = await fetchSonarrEpisodeContext(
-          tmdbId,
-          releaseDateInfo?.tvdbId,
-          this.sonarrSeriesCache,
-          episodeFetch,
-          nextEpisodeTargets(releaseDateInfo)
+        logger.info(
+          'Skipping overlay application - parent show metadata unavailable',
+          {
+            label: 'OverlayLibrary',
+            itemTitle: item.title,
+            ratingKey: item.ratingKey,
+          }
         );
+        return { skipped: true, transient: true };
+      }
+      if (episodeListNeeded) {
+        const episodeFetch = { failed: false };
+        sonarrEpisodeContext = !isShowItem
+          ? await fetchSonarrEpisodeContext(
+              childScope?.tmdbId,
+              childScope?.tvdbId,
+              this.sonarrSeriesCache,
+              episodeFetch,
+              undefined,
+              childScope?.scope
+            )
+          : await fetchSonarrEpisodeContext(
+              tmdbId,
+              releaseDateInfo?.tvdbId,
+              this.sonarrSeriesCache,
+              episodeFetch,
+              nextEpisodeTargets(releaseDateInfo)
+            );
         if (episodeFetch.failed) {
           logger.info(
             'Skipping overlay application - Sonarr episode list fetch failed',
@@ -4090,7 +4323,7 @@ class OverlayLibraryService {
         const message = `Failed to get base poster for "${item.title}": ${
           error instanceof Error ? error.message : String(error)
         }`;
-        // Plex's poster lookup reports an outage as "no poster", so check Plex is up
+        // A non-Plex 2xx reply (e.g. a proxy page) reads as "no poster", so check Plex answers
         const noPoster =
           error instanceof NoBasePosterError &&
           (await plexApi.getMetadataSafe(item.ratingKey)).status !== 'error';
@@ -4326,7 +4559,8 @@ class OverlayLibraryService {
     maintainerrResult: MaintainerrFetchResult,
     fullSyncSeasonImdbRatings?: ReadonlyMap<string, number>,
     checkCancelled?: () => boolean,
-    collectionMembership?: Map<string, string[]>
+    collectionMembership?: Map<string, string[]>,
+    fetchSeerr?: SeerrFetch
   ): Promise<SeasonSubpassResult> {
     // A Maintainerr outage tells us nothing about which seasons departed, so we
     // neither process nor clean up. Leaving existing season overlays untouched is
@@ -4425,10 +4659,22 @@ class OverlayLibraryService {
     // Identical predicate to the one buildRenderContext uses for daysUntilAction,
     // over the identical collection array, so a season can never be processed here
     // and then render without a countdown.
-    const activeSeasons = seasons.filter(
+    const countdownSeasons = seasons.filter(
       (meta) => computeDaysUntilAction(collections, meta.ratingKey) !== null
     );
-    const activeSeasonKeys = new Set(activeSeasons.map((s) => s.ratingKey));
+    const activeSeasonKeys = new Set(countdownSeasons.map((s) => s.ratingKey));
+    const { kept: activeSeasons, skipped: skippedSeasons } =
+      await partitionPlaceholderSeasons(
+        countdownSeasons,
+        plexPlaceholderShowResolver(plexApi)
+      );
+    if (skippedSeasons.length > 0) {
+      logger.info('Skipped placeholder seasons without their own poster', {
+        label: 'OverlayLibrary',
+        libraryId,
+        skipped: skippedSeasons.length,
+      });
+    }
 
     // Countdown templates always participate. When the library's full-sync
     // scope also includes season artwork, include its normal season templates
@@ -4490,6 +4736,29 @@ class OverlayLibraryService {
         )
       : undefined;
 
+    const seerrResult: SeerrJobResult =
+      fetchSeerr && readsSeerrFields(seasonRequiredContextFields)
+        ? await fetchSeerr(libraryId)
+        : { status: 'unavailable' };
+    const parentShows =
+      needsSonarrEpisodeList(seasonRequiredContextFields, false) ||
+      seerrResult.status === 'ok'
+        ? await plexApi.getMetadataBatch([
+            ...new Set(
+              activeSeasons
+                .map((season) => season.parentRatingKey)
+                .filter((key): key is string => !!key)
+            ),
+          ])
+        : undefined;
+    const seasonShowTmdbIds = new Map<string, number | undefined>();
+    if (seerrResult.status === 'ok' && parentShows) {
+      for (const key of parentShows.keys()) {
+        const show = this.showTmdbIdFrom(parentShows, key);
+        if (show) seasonShowTmdbIds.set(key, show.tmdbId);
+      }
+    }
+
     this.updateProgress(libraryId, (p) => {
       p.totalItems += activeSeasons.length;
       p.targetProgress.season.totalItems += activeSeasons.length;
@@ -4527,6 +4796,28 @@ class OverlayLibraryService {
         p.currentTitle = displayTitle;
         p.currentTarget = 'season';
       });
+
+      const showUnread =
+        seerrResult.status === 'ok' &&
+        (meta.index == null ||
+          !(
+            meta.parentRatingKey && seasonShowTmdbIds.has(meta.parentRatingKey)
+          ));
+      if (seerrResult.status === 'unreachable' || showUnread) {
+        this.updateProgress(libraryId, (p) => {
+          this.recordProgressOutcome(
+            p,
+            {
+              ratingKey: meta.ratingKey,
+              title: displayTitle,
+              target: 'season',
+            },
+            'skipped',
+            showUnread ? SEERR_SHOW_SKIP_MESSAGE : SEERR_OUTAGE_SKIP_MESSAGE
+          );
+        });
+        continue;
+      }
 
       try {
         if (seasonTmdbRatings?.failedRatingKeys.has(meta.ratingKey)) {
@@ -4595,6 +4886,13 @@ class OverlayLibraryService {
             ...(seasonTmdbRatings
               ? seasonTmdbRatings.contexts.get(meta.ratingKey)
               : {}),
+            ...(seerrResult.status === 'ok' && meta.parentRatingKey
+              ? seerrFieldsForItem(
+                  seerrResult.index,
+                  seasonShowTmdbIds.get(meta.parentRatingKey),
+                  { mediaType: 'tv', seasonNumber: meta.index }
+                )
+              : {}),
           },
           // Falls back to this full sync's per-season episode aggregation.
           undefined,
@@ -4603,7 +4901,12 @@ class OverlayLibraryService {
           true,
           undefined,
           false,
-          collectionMembership
+          collectionMembership,
+          false,
+          undefined,
+          meta.parentRatingKey && parentShows?.has(meta.parentRatingKey)
+            ? parentShows.get(meta.parentRatingKey)?.Guid ?? []
+            : undefined
         );
 
         this.updateProgress(libraryId, (p) => {
@@ -4852,8 +5155,10 @@ class OverlayLibraryService {
       mergedResolution,
       mergedVersionCount,
       needsAddedAtResave,
+      needsIdentityResave,
       needsResolutionResave,
       needsVersionCountResave,
+      withFreshIdentity,
     } = await import('./EpisodeMediaAggregator');
     const { EpisodeMediaCacheService, keepCachedDetail } = await import(
       './EpisodeMediaCacheService'
@@ -4916,9 +5221,12 @@ class OverlayLibraryService {
     const freshResolutionByKey = new Map(
       freshLightweight.map((ep) => [ep.ratingKey, ep.resolution])
     );
-    const withFreshAddedAt = (eps: EpisodeMediaInfo[]): EpisodeMediaInfo[] =>
+    const freshByKey = new Map(
+      freshLightweight.map((ep) => [ep.ratingKey, ep])
+    );
+    const withFreshFields = (eps: EpisodeMediaInfo[]): EpisodeMediaInfo[] =>
       eps.map((ep) => ({
-        ...ep,
+        ...withFreshIdentity(ep, freshByKey.get(ep.ratingKey)),
         addedAt: mergedAddedAt(
           ep.ratingKey,
           cachedByKey.get(ep.ratingKey)?.addedAt ?? ep.addedAt,
@@ -4950,7 +5258,7 @@ class OverlayLibraryService {
       cachedEpisodes.length >= freshLightweight.length
     ) {
       // All episodes are cached and fresh — filter to current episodes only
-      episodes = withFreshAddedAt(
+      episodes = withFreshFields(
         cachedEpisodes
           .filter((c) => currentKeys.has(c.ratingKey))
           .map((c) => refreshResolution(c, c))
@@ -4975,6 +5283,7 @@ class OverlayLibraryService {
         episodes.map((e) => [e.ratingKey, e.resolution])
       );
       if (
+        needsIdentityResave(cachedEpisodes, freshByKey, currentKeys) ||
         needsAddedAtResave(cachedEpisodes, mergedAddedAtByKey, currentKeys) ||
         needsResolutionResave(
           cachedEpisodes,
@@ -5013,7 +5322,7 @@ class OverlayLibraryService {
       // fetched stream detail (or lack of it) for stale / detail-upgrade
       // entries. resolveFetchedEpisodeDetail owns the per-row hasStreamDetail
       // decision so an empty or missing stream can't masquerade as detailed.
-      episodes = withFreshAddedAt(
+      episodes = withFreshFields(
         freshLightweight.map((ep) => {
           if (!detailKeys.has(ep.ratingKey) && cachedByKey.has(ep.ratingKey)) {
             const cached = cachedByKey.get(ep.ratingKey)!;
@@ -5032,7 +5341,7 @@ class OverlayLibraryService {
       await cacheService.saveEpisodes(serverId, libraryId, episodes);
     } else {
       // No stream detail needed — use lightweight data
-      episodes = withFreshAddedAt(
+      episodes = withFreshFields(
         keepCachedDetail(freshLightweight, cachedByKey, staleKeys).map((ep) => {
           const cached = cachedByKey.get(ep.ratingKey);
           return cached && !staleKeys.has(ep.ratingKey)
@@ -5046,11 +5355,42 @@ class OverlayLibraryService {
     }
 
     // Authoritative scan only, and only once the save above has succeeded.
-    await cacheService.deleteEpisodes(
-      serverId,
-      libraryId,
-      scanner.trailerRatingKeys ?? []
-    );
+    // A truncated or empty listing must not read as "everything was deleted".
+    const listComplete =
+      !scanner.listTruncated &&
+      currentKeys.size + (scanner.trailerRatingKeys?.length ?? 0) > 0;
+    if (!listComplete && cachedEpisodes.length > 0) {
+      logger.warn('Skipping removal of deleted episodes from cache', {
+        label: 'EpisodeScanner',
+        libraryId,
+        truncated: !!scanner.listTruncated,
+        listed: currentKeys.size,
+      });
+    }
+    const trailerKeys = new Set(scanner.trailerRatingKeys ?? []);
+    const candidateKeys = listComplete
+      ? cachedEpisodes
+          .map((c) => c.ratingKey)
+          .filter((key) => !currentKeys.has(key) && !trailerKeys.has(key))
+          .slice(0, OverlayLibraryService.MAX_ABSENT_CHECKS)
+      : [];
+    const confirmedGone: string[] = [];
+    for (const key of candidateKeys) {
+      if ((await plexApi.getMetadataSafe(key)).status === 'not_found') {
+        confirmedGone.push(key);
+      }
+    }
+    await cacheService.deleteEpisodes(serverId, libraryId, [
+      ...trailerKeys,
+      ...confirmedGone,
+    ]);
+    if (confirmedGone.length > 0) {
+      logger.info('Removed deleted episodes from episode media cache', {
+        label: 'EpisodeScanner',
+        libraryId,
+        count: confirmedGone.length,
+      });
+    }
     await cacheService.cleanExpired(serverId, libraryId);
 
     const aggregator = new EpisodeMediaAggregator();
@@ -5087,7 +5427,7 @@ class OverlayLibraryService {
    *   concurrent full library scan writing that map.
    * - Reflects the cache as of the last scan. It does not re-filter to
    *   currently-existing episodes, so an episode deleted from Plex can still
-   *   count toward a badge until the next nightly scan self-heals it. Resolution
+   *   count toward a badge until the next full overlay run removes its row. Resolution
    *   comes from the lightweight scan and is correct immediately; HDR/DV only
    *   become correct once a full scan has written stream detail. Both windows
    *   close at the next runEpisodeScan.
