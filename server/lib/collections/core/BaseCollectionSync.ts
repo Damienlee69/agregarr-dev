@@ -2548,12 +2548,14 @@ export abstract class BaseCollectionSync<TSource extends CollectionSource>
           updateConfig.everLibraryPromoted = false;
         }
 
-        await plexClient.updateCollectionSortTitle(
+        const written = await plexClient.updateCollectionSortTitle(
           collectionRatingKey,
           sortTitle,
           // Plex omits titleSort when it equals the title.
           options.existingTitleSort ?? options.existingTitle
         );
+        // A failed write keeps the reset armed for the next sync.
+        if (!written) delete updateConfig.everLibraryPromoted;
 
         // Groups never latch everLibraryPromoted (one config, many members) and only ever set the normalized flag.
         if (matchingConfig && isMultiCollectionPattern(matchingConfig)) {
@@ -3164,6 +3166,8 @@ export abstract class BaseCollectionSync<TSource extends CollectionSource>
     if (config.networksCountry) parts.push(config.networksCountry);
     if (config.subtype === 'advanced_custom_tmdb' && config.tmdbAdvancedFilters)
       parts.push(JSON.stringify(config.tmdbAdvancedFilters));
+    if (config.subtype === 'random' && config.imdbSkipNewsLists)
+      parts.push('skip-news');
 
     return parts.join(':');
   }
